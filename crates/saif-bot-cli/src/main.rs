@@ -1,0 +1,822 @@
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand};
+use saif_bot_core::{
+    load_or_default_config, resolve_home_dir, AccountState, HarnessKind, LoginProfileRecord,
+    NodeSnapshot, NodeStatus, SaifBotConfig,
+};
+use saif_bot_runtime::harness_probe::resolve_binary_path;
+use saif_bot_runtime::{
+    probe_local_binaries, read_host_memory, run_mcp_audit, run_mcp_audit_optional,
+    AdmissionDecision, BinaryProbe, HostMemorySnapshot, McpAuditReport, SaifGuard,
+};
+use saif_bot_vault::{
+    classify_quota_state, parse_agy_usage_json, CandidateProfile, CapsuleLayout, CapsuleManager,
+    FallbackFsm, SecretScope, VaultStore,
+};
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "saif-bot",
+    version,
+    about = "100% Pure-Rust Multi-Harness, Multi-Account & Tailscale Mesh Control Plane (SAIF Pilar 5)"
+)]
+struct Cli {
+    /// Override state home directory (defaults to SAIF_BOT_HOME or ~/.saif-bot)
+    #[arg(long, global = true, env = "SAIF_BOT_HOME")]
+    home: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: TopCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum TopCommand {
+    /// Inspect SAIF_BOT_HOME, SQLite WAL state, binaries, host RAM, and MCP footprint
+    Doctor,
+    /// RAM-aware admission control & MCP RSS hygiene tools (SaifGuard)
+    Guard(GuardArgs),
+    /// Manage isolated LoginProfile capsules, quotas, and fallback rotation
+    Profile(ProfileArgs),
+}
+
+#[derive(Debug, Args)]
+struct GuardArgs {
+    #[command(subcommand)]
+    command: GuardCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum GuardCommand {
+    /// Evaluate local RAM & MCP admission decision for a harness spawn
+    Ram {
+        #[arg(long, default_value = "agy")]
+        harness: String,
+    },
+    /// Audit configured and live MCP processes (native pure-Rust mcp_audit parity)
+    McpAudit {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        mcp_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 250.0)]
+        warn_mb: f64,
+        #[arg(long, default_value_t = 10)]
+        warn_procs: usize,
+        #[arg(long)]
+        strict: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ProfileArgs {
+    #[command(subcommand)]
+    command: ProfileCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommand {
+    /// Provision an isolated LoginProfile capsule and register it in SQLite WAL
+    Add {
+        id: String,
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "local")]
+        node_id: String,
+        #[arg(long, default_value_t = 100)]
+        priority: i32,
+        #[arg(long, default_value_t = 1)]
+        max_concurrent: u32,
+        #[arg(long)]
+        shared_gemini_config: Option<PathBuf>,
+    },
+    /// List configured LoginProfiles with lease, auth marker, and quota state
+    List,
+    /// Poll `agy usage --json` (or load a snapshot file) and update capsule quota state
+    Usage {
+        id: String,
+        #[arg(long)]
+        from_json: Option<PathBuf>,
+    },
+    /// Park a LoginProfile into cooldown for N seconds
+    Park {
+        id: String,
+        #[arg(long)]
+        seconds: u64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Restore a LoginProfile to Active state and clear its cooldown
+    Activate { id: String },
+    /// Recover expired cooldowns and pick the next eligible fallback candidate
+    Next {
+        #[arg(long)]
+        exclude: Option<String>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    home: PathBuf,
+    db_path: PathBuf,
+    journal_mode: String,
+    memory: HostMemorySnapshot,
+    binaries: Vec<BinaryProbe>,
+    mcp_summary: saif_bot_runtime::McpAuditSummary,
+    agy_admission: AdmissionDecision,
+}
+
+#[derive(Debug, Serialize)]
+struct RamGuardReport {
+    harness: HarnessKind,
+    memory: HostMemorySnapshot,
+    mcp_summary: saif_bot_runtime::McpAuditSummary,
+    decision: AdmissionDecision,
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileListItem {
+    profile_id: String,
+    harness: HarnessKind,
+    label: String,
+    node_id: String,
+    state: AccountState,
+    priority_rank: i32,
+    active_leases: u32,
+    max_concurrent: u32,
+    auth_present: bool,
+    min_quota_pct: Option<f64>,
+    cooldown_until: Option<i64>,
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<ExitCode> {
+    let home = resolve_home_dir(cli.home.as_deref());
+    let cfg = load_or_default_config(&home)?;
+    let json = cli.json;
+
+    match cli.command {
+        TopCommand::Doctor => cmd_doctor(&home, &cfg, json),
+        TopCommand::Guard(g) => match g.command {
+            GuardCommand::Ram { harness } => cmd_guard_ram(&home, &cfg, &harness, json),
+            GuardCommand::McpAudit {
+                config,
+                mcp_dir,
+                warn_mb,
+                warn_procs,
+                strict,
+            } => cmd_guard_mcp_audit(config, mcp_dir, warn_mb, warn_procs, strict, json),
+        },
+        TopCommand::Profile(p) => match p.command {
+            ProfileCommand::Add {
+                id,
+                harness,
+                label,
+                node_id,
+                priority,
+                max_concurrent,
+                shared_gemini_config,
+            } => cmd_profile_add(
+                &home,
+                &cfg,
+                &id,
+                &harness,
+                label,
+                &node_id,
+                priority,
+                max_concurrent,
+                shared_gemini_config,
+                json,
+            ),
+            ProfileCommand::List => cmd_profile_list(&home, json),
+            ProfileCommand::Usage { id, from_json } => {
+                cmd_profile_usage(&home, &cfg, &id, from_json, json)
+            }
+            ProfileCommand::Park {
+                id,
+                seconds,
+                reason,
+            } => cmd_profile_park(&home, &id, seconds, reason, json),
+            ProfileCommand::Activate { id } => cmd_profile_activate(&home, &id, json),
+            ProfileCommand::Next { exclude } => {
+                cmd_profile_next(&home, &cfg, exclude.as_deref(), json)
+            }
+        },
+    }
+}
+
+fn default_mcp_paths() -> (PathBuf, PathBuf) {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    (
+        home.join(".gemini").join("config").join("mcp_config.json"),
+        home.join(".gemini").join("antigravity-cli").join("mcp"),
+    )
+}
+
+fn open_vault(home: &Path) -> Result<(PathBuf, VaultStore)> {
+    let db_path = home.join("state.db");
+    let store = VaultStore::open(&db_path)?;
+    Ok((db_path, store))
+}
+
+fn ensure_node_registered(
+    store: &VaultStore,
+    node_id: &str,
+    mem: &HostMemorySnapshot,
+) -> Result<()> {
+    let existing = store.list_nodes()?;
+    if existing.iter().any(|n| n.node_id == node_id) {
+        return Ok(());
+    }
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| node_id.to_string());
+    store.upsert_node(&NodeSnapshot {
+        node_id: node_id.to_string(),
+        hostname: hostname.clone(),
+        magic_dns: hostname,
+        tailscale_ip: "127.0.0.1".to_string(),
+        os: std::env::consts::OS.to_string(),
+        total_ram_mb: mem.total_mb(),
+        avail_ram_mb: mem.available_mb(),
+        active_sessions: 0,
+        max_sessions: 4,
+        status: NodeStatus::Online,
+        last_heartbeat_at: Utc::now().timestamp(),
+    })?;
+    Ok(())
+}
+
+fn cmd_doctor(home: &Path, cfg: &SaifBotConfig, json: bool) -> Result<ExitCode> {
+    let (db_path, store) = open_vault(home)?;
+    let journal_mode = store.journal_mode()?;
+    let memory = read_host_memory()?;
+    let binaries = probe_local_binaries();
+    let (def_cfg, def_mcp) = default_mcp_paths();
+    let mcp_report = run_mcp_audit_optional(
+        &def_cfg,
+        &def_mcp,
+        cfg.guard.mcp_warn_mb,
+        cfg.guard.mcp_warn_procs,
+    )?;
+    let peers = store.list_nodes()?;
+    let agy_admission =
+        SaifGuard::evaluate(HarnessKind::Agy, &memory, &mcp_report, &peers, &cfg.guard);
+
+    let report = DoctorReport {
+        home: home.to_path_buf(),
+        db_path,
+        journal_mode,
+        memory,
+        binaries,
+        mcp_summary: mcp_report.summary,
+        agy_admission,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("saif-bot doctor");
+        println!("  Home:         {}", report.home.display());
+        println!(
+            "  SQLite DB:    {} (journal={})",
+            report.db_path.display(),
+            report.journal_mode
+        );
+        println!(
+            "  Host RAM:     {} MiB available / {} MiB total (swap free {} MiB)",
+            report.memory.available_mb(),
+            report.memory.total_mb(),
+            report.memory.swap_free_mb()
+        );
+        println!(
+            "  MCP Hygiene:  {} live procs ({:.1} MiB RSS), est/sess {} MiB full / {} MiB slim",
+            report.mcp_summary.live_processes,
+            report.mcp_summary.total_rss_mb,
+            report.mcp_summary.full_session_mcp_mb,
+            report.mcp_summary.slim_session_mcp_mb
+        );
+        println!("  Binaries:");
+        for b in &report.binaries {
+            let status = if b.found {
+                b.version.as_deref().unwrap_or("found")
+            } else {
+                "missing"
+            };
+            println!(
+                "    - {:9} {:30} {}",
+                b.name,
+                status,
+                b.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+        }
+        println!("  Agy Guard:    {:?}", report.agy_admission);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_guard_ram(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    harness_raw: &str,
+    json: bool,
+) -> Result<ExitCode> {
+    let harness: HarnessKind = harness_raw.parse()?;
+    let memory = read_host_memory()?;
+    let (def_cfg, def_mcp) = default_mcp_paths();
+    let mcp_report = run_mcp_audit_optional(
+        &def_cfg,
+        &def_mcp,
+        cfg.guard.mcp_warn_mb,
+        cfg.guard.mcp_warn_procs,
+    )?;
+    let peers = if home.join("state.db").is_file() {
+        let (_, store) = open_vault(home)?;
+        store
+            .list_nodes()?
+            .into_iter()
+            .filter(|n| n.node_id != "local")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let decision = SaifGuard::evaluate(harness, &memory, &mcp_report, &peers, &cfg.guard);
+    let report = RamGuardReport {
+        harness,
+        memory,
+        mcp_summary: mcp_report.summary,
+        decision,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("SaifGuard Admission ({}):", report.harness);
+        println!(
+            "  MemAvailable: {} MiB / {} MiB",
+            report.memory.available_mb(),
+            report.memory.total_mb()
+        );
+        println!(
+            "  MCP Est/Sess: {} MiB full, {} MiB slim ({} live procs, {:.1} MiB RSS)",
+            report.mcp_summary.full_session_mcp_mb,
+            report.mcp_summary.slim_session_mcp_mb,
+            report.mcp_summary.live_processes,
+            report.mcp_summary.total_rss_mb
+        );
+        println!("  Decision:     {:?}", report.decision);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_guard_mcp_audit(
+    config: Option<PathBuf>,
+    mcp_dir: Option<PathBuf>,
+    warn_mb: f64,
+    warn_procs: usize,
+    strict: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let (def_cfg, def_mcp) = default_mcp_paths();
+    let report = match config {
+        Some(cfg_path) => {
+            run_mcp_audit(&cfg_path, &mcp_dir.unwrap_or(def_mcp), warn_mb, warn_procs)?
+        }
+        None => run_mcp_audit_optional(&def_cfg, &mcp_dir.unwrap_or(def_mcp), warn_mb, warn_procs)?,
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_mcp_audit_text(&report);
+    }
+
+    if strict && report.summary.has_warnings {
+        return Ok(ExitCode::from(2));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_mcp_audit_text(report: &McpAuditReport) {
+    println!("=== MCP CONFIG & CLI LOAD STATUS ===");
+    println!(
+        "{:<24} {:<18} {:<16} Est/Sess",
+        "Server", "Kind", "Headless CLI"
+    );
+    println!("{}", "-".repeat(72));
+    for item in &report.config.configured {
+        let cli_state = if item.loaded_in_cli {
+            "loaded"
+        } else {
+            "inactive/unauth"
+        };
+        println!(
+            "{:<24} {:<18} {:<16} ~{} MB",
+            item.name,
+            item.kind.as_str(),
+            cli_state,
+            item.estimated_per_session_mb
+        );
+    }
+    if !report.config.extra_loaded_dirs.is_empty() {
+        println!(
+            "Extra loaded MCP dirs (outside mcp_config.json): {}",
+            report.config.extra_loaded_dirs.join(", ")
+        );
+    }
+    println!();
+    println!(
+        "=== LIVE MCP PROCESSES ({} procs, {:.1} MB RSS total) ===",
+        report.summary.live_processes, report.summary.total_rss_mb
+    );
+    if report.live_processes.is_empty() {
+        println!("(no matching live MCP processes detected)");
+    } else {
+        println!("{:>8} {:>8} {:>8}  Command", "PID", "PPID", "RSS(MB)");
+        for p in &report.live_processes {
+            println!("{:>8} {:>8} {:>8.1}  {}", p.pid, p.ppid, p.rss_mb, p.cmd);
+        }
+    }
+    println!();
+    println!("=== ADVISORIES ===");
+    if report.advisories.is_empty() {
+        println!("[OK] No MCP hygiene or RAM warnings.");
+    } else {
+        for adv in &report.advisories {
+            println!(
+                "[{}] ({}) {}",
+                adv.severity.to_ascii_uppercase(),
+                adv.code,
+                adv.message
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_profile_add(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    id: &str,
+    harness_raw: &str,
+    label: Option<String>,
+    node_id: &str,
+    priority: i32,
+    max_concurrent: u32,
+    shared_gemini_config: Option<PathBuf>,
+    json: bool,
+) -> Result<ExitCode> {
+    let harness: HarnessKind = harness_raw.parse()?;
+    let (_, store) = open_vault(home)?;
+    let mem = read_host_memory()?;
+    ensure_node_registered(&store, node_id, &mem)?;
+
+    let existing_on_node = store
+        .list_profiles()?
+        .into_iter()
+        .filter(|p| p.node_id == node_id && p.profile_id != id)
+        .count();
+    if existing_on_node >= cfg.fallback.max_capsules_per_node {
+        bail!(
+            "node '{node_id}' already has {} capsules (fair-use cap max_capsules_per_node={})",
+            existing_on_node,
+            cfg.fallback.max_capsules_per_node
+        );
+    }
+
+    let shared_cfg = shared_gemini_config.or_else(|| cfg.shared_gemini_config.clone());
+    let layout = CapsuleManager::provision(home, id, harness, shared_cfg.as_deref())?;
+    let record = LoginProfileRecord {
+        profile_id: id.to_string(),
+        harness,
+        label: label.unwrap_or_else(|| id.to_string()),
+        node_id: node_id.to_string(),
+        capsule_dir: layout.root_dir.to_string_lossy().into_owned(),
+        priority_rank: priority,
+        max_concurrent: max_concurrent.max(1),
+        active_leases: 0,
+        state: AccountState::Active,
+        cooldown_until: None,
+        last_error: None,
+        updated_at: Utc::now().timestamp(),
+    };
+    store.upsert_profile(&record)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": record,
+                "layout": layout,
+            }))?
+        );
+    } else {
+        println!(
+            "Provisioned capsule '{}' (harness={}, node={}, dir={})",
+            record.profile_id, record.harness, record.node_id, record.capsule_dir
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_list(home: &Path, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let profiles = store.list_profiles()?;
+    let mut items = Vec::with_capacity(profiles.len());
+
+    for p in profiles {
+        let layout =
+            CapsuleManager::layout_for(Path::new(&p.capsule_dir), &p.profile_id, p.harness);
+        let buckets = store.latest_quota_for_profile(&p.profile_id)?;
+        let min_quota_pct = buckets
+            .iter()
+            .map(|b| (b.remaining_fraction * 1000.0).round() / 10.0)
+            .reduce(f64::min);
+
+        items.push(ProfileListItem {
+            profile_id: p.profile_id,
+            harness: p.harness,
+            label: p.label,
+            node_id: p.node_id,
+            state: p.state,
+            priority_rank: p.priority_rank,
+            active_leases: p.active_leases,
+            max_concurrent: p.max_concurrent,
+            auth_present: layout.auth_present(),
+            min_quota_pct,
+            cooldown_until: p.cooldown_until,
+        });
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if items.is_empty() {
+        println!("(no LoginProfiles provisioned under {})", home.display());
+    } else {
+        println!(
+            "{:<16} {:<9} {:<16} {:<7} {:<6} {:<8} Node",
+            "Profile", "Harness", "State", "Leases", "Auth", "MinQuota"
+        );
+        println!("{}", "-".repeat(74));
+        for it in &items {
+            let quota_str = it
+                .min_quota_pct
+                .map(|q| format!("{q:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "{:<16} {:<9} {:<16} {}/{:<5} {:<6} {:<8} {}",
+                it.profile_id,
+                it.harness.as_str(),
+                it.state.as_str(),
+                it.active_leases,
+                it.max_concurrent,
+                if it.auth_present { "yes" } else { "no" },
+                quota_str,
+                it.node_id
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_usage(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    id: &str,
+    from_json: Option<PathBuf>,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, mut store) = open_vault(home)?;
+    let profile = store
+        .get_profile(id)?
+        .with_context(|| format!("profile '{id}' not found"))?;
+    if profile.harness != HarnessKind::Agy {
+        bail!(
+            "profile '{}' uses harness '{}' (quota JSON polling currently applies to 'agy')",
+            profile.profile_id,
+            profile.harness
+        );
+    }
+
+    let raw_json = match from_json {
+        Some(path) => fs::read_to_string(&path)
+            .with_context(|| format!("failed reading quota JSON file {}", path.display()))?,
+        None => {
+            let agy_bin = resolve_binary_path("agy")
+                .context("`agy` binary not found in PATH or ~/.local/bin")?;
+            let layout = CapsuleLayout {
+                profile_id: profile.profile_id.clone(),
+                harness: profile.harness,
+                root_dir: PathBuf::from(&profile.capsule_dir),
+                gemini_dir: Some(PathBuf::from(&profile.capsule_dir).join("gemini")),
+                app_data_dir: Some(
+                    PathBuf::from(&profile.capsule_dir)
+                        .join("gemini")
+                        .join("antigravity-cli"),
+                ),
+                home_wrapper_dir: Some(PathBuf::from(&profile.capsule_dir).join("home")),
+                harness_state_dir: PathBuf::from(&profile.capsule_dir)
+                    .join("gemini")
+                    .join("antigravity-cli"),
+            };
+            let scope = SecretScope::load_from_home(home, false, true);
+            let child_env = layout.harness_env(&scope, home);
+            let out = Command::new(&agy_bin)
+                .args(["usage", "--json"])
+                .env_clear()
+                .envs(&child_env)
+                .output()
+                .with_context(|| format!("failed spawning {}", agy_bin.display()))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                bail!(
+                    "`agy usage --json` failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            String::from_utf8(out.stdout).context("non-UTF8 output from `agy usage --json`")?
+        }
+    };
+
+    let report = parse_agy_usage_json(&raw_json)?;
+    let now = Utc::now().timestamp();
+    store.record_quota_snapshots(id, &report.buckets, now)?;
+    let next_state = classify_quota_state(&report, cfg.fallback.soft_limit_fraction);
+    store.update_profile_state(id, next_state, None, None, now)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile_id": id,
+                "state": next_state,
+                "report": report,
+            }))?
+        );
+    } else {
+        println!("Quota for '{}' -> state: {}", id, next_state);
+        for b in &report.buckets {
+            println!(
+                "  - {:<16} {:<6} {:>5.1}%  reset={}",
+                b.bucket_id,
+                b.window_label,
+                b.remaining_fraction * 100.0,
+                b.reset_time.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_park(
+    home: &Path,
+    id: &str,
+    seconds: u64,
+    reason: Option<String>,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    if store.get_profile(id)?.is_none() {
+        bail!("profile '{id}' not found");
+    }
+    let now = Utc::now().timestamp();
+    let until = now.saturating_add(i64::try_from(seconds).unwrap_or(3600));
+    let reason_str = reason.unwrap_or_else(|| "manual_park".to_string());
+    store.update_profile_state(
+        id,
+        AccountState::ParkedCooldown,
+        Some(until),
+        Some(&reason_str),
+        now,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile_id": id,
+                "state": AccountState::ParkedCooldown,
+                "cooldown_until": until,
+                "reason": reason_str,
+            }))?
+        );
+    } else {
+        println!("Parked '{id}' until epoch {until} ({reason_str})");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_activate(home: &Path, id: &str, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    if store.get_profile(id)?.is_none() {
+        bail!("profile '{id}' not found");
+    }
+    let now = Utc::now().timestamp();
+    store.update_profile_state(id, AccountState::Active, None, None, now)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile_id": id,
+                "state": AccountState::Active,
+            }))?
+        );
+    } else {
+        println!("Activated '{id}'");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_next(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    exclude: Option<&str>,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let now = Utc::now().timestamp();
+    let mut records = store.list_profiles()?;
+    let recovered = FallbackFsm::recover_cooldowns(&mut records, now);
+    for id in &recovered {
+        store.update_profile_state(id, AccountState::Active, None, None, now)?;
+    }
+
+    let mut candidates = Vec::with_capacity(records.len());
+    for rec in records {
+        let buckets = store.latest_quota_for_profile(&rec.profile_id)?;
+        let min_q = buckets
+            .iter()
+            .map(|b| b.remaining_fraction)
+            .reduce(f64::min);
+        candidates.push(CandidateProfile {
+            record: rec,
+            min_quota_fraction: min_q,
+        });
+    }
+
+    let selected = FallbackFsm::select_next(&candidates, exclude, &cfg.fallback, now)
+        .map(|c| c.record.clone());
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "recovered_from_cooldown": recovered,
+                "selected": selected,
+            }))?
+        );
+    } else {
+        if !recovered.is_empty() {
+            println!("Recovered from cooldown: {}", recovered.join(", "));
+        }
+        match selected {
+            Some(sel) => println!(
+                "Selected next profile: {} (harness={}, state={}, priority={})",
+                sel.profile_id, sel.harness, sel.state, sel.priority_rank
+            ),
+            None => println!("(no eligible fallback profile)"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

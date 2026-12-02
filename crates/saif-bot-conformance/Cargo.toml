@@ -1,0 +1,14 @@
+[package]
+name = "saif-bot-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+saif-bot-core = { path = "../saif-bot-core" }
+saif-bot-vault = { path = "../saif-bot-vault" }
+saif-bot-runtime = { path = "../saif-bot-runtime" }
+serde_json.workspace = true

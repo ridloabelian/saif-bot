@@ -1,0 +1,834 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use saif_bot_core::{
+    redact_sensitive_text, AccountState, HarnessKind, LoginProfileRecord, NodeSnapshot, NodeStatus,
+    QuotaBucket,
+};
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+const MAX_FTS_INDEX_CHARS: usize = 8192;
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("SQLite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("domain validation error: {0}")]
+    Domain(#[from] saif_bot_core::DomainError),
+}
+
+const SCHEMA_V1_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id TEXT PRIMARY KEY,
+    hostname TEXT NOT NULL,
+    magic_dns TEXT NOT NULL,
+    tailscale_ip TEXT NOT NULL,
+    os TEXT NOT NULL,
+    total_ram_mb INTEGER NOT NULL,
+    avail_ram_mb INTEGER NOT NULL,
+    active_sessions INTEGER NOT NULL DEFAULT 0,
+    max_sessions INTEGER NOT NULL DEFAULT 3,
+    status TEXT NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_profiles (
+    profile_id TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    label TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes(node_id),
+    capsule_dir TEXT NOT NULL,
+    priority_rank INTEGER NOT NULL DEFAULT 100,
+    max_concurrent INTEGER NOT NULL DEFAULT 1,
+    active_leases INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    cooldown_until INTEGER,
+    last_error TEXT,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL REFERENCES login_profiles(profile_id) ON DELETE CASCADE,
+    group_name TEXT NOT NULL,
+    bucket_id TEXT NOT NULL,
+    bucket_name TEXT NOT NULL,
+    window_label TEXT NOT NULL,
+    remaining_fraction REAL NOT NULL,
+    reset_time TEXT,
+    captured_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    base_commit_sha TEXT NOT NULL,
+    allocated_port INTEGER,
+    owner_node_id TEXT NOT NULL REFERENCES nodes(node_id),
+    active_profile_id TEXT REFERENCES login_profiles(profile_id),
+    harness TEXT NOT NULL,
+    external_session_id TEXT,
+    inbox_state TEXT NOT NULL,
+    mode_preference TEXT NOT NULL DEFAULT 'chat',
+    pty_socket_path TEXT,
+    migrated_to_node TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    profile_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    user_prompt TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fallback_count INTEGER NOT NULL DEFAULT 0,
+    checkpoint_summary TEXT,
+    stop_reason TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    UNIQUE(thread_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS turn_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS diff_annotations (
+    annotation_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    hunk_header TEXT NOT NULL,
+    old_line INTEGER,
+    new_line INTEGER,
+    line_side TEXT NOT NULL,
+    comment TEXT NOT NULL,
+    dispatched_turn_id TEXT REFERENCES turns(turn_id),
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+    approval_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resolved_via TEXT,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    sub_id TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth_secret TEXT NOT NULL,
+    device_label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_sent_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS thread_migrations (
+    migration_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    patch_bytes INTEGER NOT NULL CHECK (patch_bytes < 52428800),
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+    thread_id UNINDEXED,
+    turn_id UNINDEXED,
+    searchable_text,
+    tokenize = 'trigram'
+);
+"#;
+
+/// SQLite WAL persistence handle for `saif-bot` (`~/.saif-bot/state.db`).
+pub struct VaultStore {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewTurnRecord<'a> {
+    pub turn_id: &'a str,
+    pub thread_id: &'a str,
+    pub seq: i64,
+    pub profile_id: &'a str,
+    pub harness: HarnessKind,
+    pub user_prompt: &'a str,
+    pub started_at: i64,
+}
+
+impl VaultStore {
+    pub fn open(db_path: &Path) -> Result<Self, VaultError> {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, VaultError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self, VaultError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn.execute_batch(SCHEMA_V1_DDL)?;
+        Ok(Self { conn })
+    }
+
+    pub fn journal_mode(&self) -> Result<String, VaultError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))?)
+    }
+
+    pub fn upsert_node(&self, node: &NodeSnapshot) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO nodes (
+                node_id, hostname, magic_dns, tailscale_ip, os,
+                total_ram_mb, avail_ram_mb, active_sessions, max_sessions, status, last_heartbeat_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(node_id) DO UPDATE SET
+                hostname = excluded.hostname,
+                magic_dns = excluded.magic_dns,
+                tailscale_ip = excluded.tailscale_ip,
+                os = excluded.os,
+                total_ram_mb = excluded.total_ram_mb,
+                avail_ram_mb = excluded.avail_ram_mb,
+                active_sessions = excluded.active_sessions,
+                max_sessions = excluded.max_sessions,
+                status = excluded.status,
+                last_heartbeat_at = excluded.last_heartbeat_at",
+            params![
+                node.node_id,
+                node.hostname,
+                node.magic_dns,
+                node.tailscale_ip,
+                node.os,
+                i64::try_from(node.total_ram_mb).unwrap_or(i64::MAX),
+                i64::try_from(node.avail_ram_mb).unwrap_or(i64::MAX),
+                i64::from(node.active_sessions),
+                i64::from(node.max_sessions),
+                node.status.as_str(),
+                node.last_heartbeat_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_nodes(&self) -> Result<Vec<NodeSnapshot>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, hostname, magic_dns, tailscale_ip, os,
+                    total_ram_mb, avail_ram_mb, active_sessions, max_sessions, status, last_heartbeat_at
+             FROM nodes
+             ORDER BY node_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status_raw: String = row.get(9)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                status_raw,
+                row.get::<_, i64>(10)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                node_id,
+                hostname,
+                magic_dns,
+                tailscale_ip,
+                os,
+                total_ram_mb,
+                avail_ram_mb,
+                active_sessions,
+                max_sessions,
+                status_raw,
+                last_heartbeat_at,
+            ) = row?;
+            out.push(NodeSnapshot {
+                node_id,
+                hostname,
+                magic_dns,
+                tailscale_ip,
+                os,
+                total_ram_mb: u64::try_from(total_ram_mb.max(0)).unwrap_or(0),
+                avail_ram_mb: u64::try_from(avail_ram_mb.max(0)).unwrap_or(0),
+                active_sessions: u32::try_from(active_sessions.max(0)).unwrap_or(0),
+                max_sessions: u32::try_from(max_sessions.max(0)).unwrap_or(0),
+                status: status_raw.parse::<NodeStatus>()?,
+                last_heartbeat_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_profile(&self, profile: &LoginProfileRecord) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO login_profiles (
+                profile_id, harness, label, node_id, capsule_dir, priority_rank,
+                max_concurrent, active_leases, state, cooldown_until, last_error, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                harness = excluded.harness,
+                label = excluded.label,
+                node_id = excluded.node_id,
+                capsule_dir = excluded.capsule_dir,
+                priority_rank = excluded.priority_rank,
+                max_concurrent = excluded.max_concurrent,
+                state = excluded.state,
+                cooldown_until = excluded.cooldown_until,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                profile.profile_id,
+                profile.harness.as_str(),
+                profile.label,
+                profile.node_id,
+                profile.capsule_dir,
+                profile.priority_rank,
+                i64::from(profile.max_concurrent),
+                i64::from(profile.active_leases),
+                profile.state.as_str(),
+                profile.cooldown_until,
+                profile.last_error,
+                profile.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_profile(&self, profile_id: &str) -> Result<Option<LoginProfileRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT profile_id, harness, label, node_id, capsule_dir, priority_rank,
+                    max_concurrent, active_leases, state, cooldown_until, last_error, updated_at
+             FROM login_profiles
+             WHERE profile_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![profile_id], map_profile_row)
+            .optional()?;
+        match row {
+            Some(raw) => Ok(Some(decode_profile_row(raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<LoginProfileRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT profile_id, harness, label, node_id, capsule_dir, priority_rank,
+                    max_concurrent, active_leases, state, cooldown_until, last_error, updated_at
+             FROM login_profiles
+             ORDER BY priority_rank ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_profile_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode_profile_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_profile_state(
+        &self,
+        profile_id: &str,
+        state: AccountState,
+        cooldown_until: Option<i64>,
+        last_error: Option<&str>,
+        updated_at: i64,
+    ) -> Result<usize, VaultError> {
+        let sanitized_err = last_error.map(redact_sensitive_text);
+        let changed = self.conn.execute(
+            "UPDATE login_profiles
+             SET state = ?2,
+                 cooldown_until = ?3,
+                 last_error = ?4,
+                 updated_at = ?5
+             WHERE profile_id = ?1",
+            params![
+                profile_id,
+                state.as_str(),
+                cooldown_until,
+                sanitized_err,
+                updated_at
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    /// Atomically claim one concurrent lease slot if profile is routable and below `max_concurrent`.
+    pub fn try_acquire_lease(&self, profile_id: &str, now_epoch: i64) -> Result<bool, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE login_profiles
+             SET active_leases = active_leases + 1,
+                 updated_at = ?2
+             WHERE profile_id = ?1
+               AND state IN ('active', 'soft_limited')
+               AND active_leases < max_concurrent
+               AND (cooldown_until IS NULL OR cooldown_until <= ?2)",
+            params![profile_id, now_epoch],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn release_lease(&self, profile_id: &str, now_epoch: i64) -> Result<(), VaultError> {
+        self.conn.execute(
+            "UPDATE login_profiles
+             SET active_leases = MAX(active_leases - 1, 0),
+                 updated_at = ?2
+             WHERE profile_id = ?1",
+            params![profile_id, now_epoch],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_quota_snapshots(
+        &mut self,
+        profile_id: &str,
+        buckets: &[QuotaBucket],
+        captured_at: i64,
+    ) -> Result<(), VaultError> {
+        for bucket in buckets {
+            bucket.validate()?;
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO quota_snapshots (
+                    profile_id, group_name, bucket_id, bucket_name, window_label,
+                    remaining_fraction, reset_time, captured_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for b in buckets {
+                stmt.execute(params![
+                    profile_id,
+                    b.group_name,
+                    b.bucket_id,
+                    b.bucket_name,
+                    b.window_label,
+                    b.remaining_fraction,
+                    b.reset_time,
+                    captured_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn latest_quota_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<QuotaBucket>, VaultError> {
+        let latest_ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(captured_at) FROM quota_snapshots WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let Some(ts) = latest_ts else {
+            return Ok(Vec::new());
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT group_name, bucket_id, bucket_name, window_label, remaining_fraction, reset_time
+             FROM quota_snapshots
+             WHERE profile_id = ?1 AND captured_at = ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id, ts], |row| {
+            Ok(QuotaBucket {
+                group_name: row.get(0)?,
+                bucket_id: row.get(1)?,
+                bucket_name: row.get(2)?,
+                window_label: row.get(3)?,
+                remaining_fraction: row.get(4)?,
+                reset_time: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Create or update minimal thread metadata (primarily used by tests and runtime hydration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_thread_record(
+        &self,
+        thread_id: &str,
+        title: &str,
+        repo_root: &str,
+        worktree_path: &str,
+        branch_name: &str,
+        base_commit_sha: &str,
+        owner_node_id: &str,
+        active_profile_id: Option<&str>,
+        harness: HarnessKind,
+        now_epoch: i64,
+    ) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO threads (
+                thread_id, title, repo_root, worktree_path, branch_name, base_commit_sha,
+                owner_node_id, active_profile_id, harness, inbox_state, mode_preference,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'idle', 'chat', ?10, ?10)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                title = excluded.title,
+                active_profile_id = excluded.active_profile_id,
+                harness = excluded.harness,
+                updated_at = excluded.updated_at",
+            params![
+                thread_id,
+                title,
+                repo_root,
+                worktree_path,
+                branch_name,
+                base_commit_sha,
+                owner_node_id,
+                active_profile_id,
+                harness.as_str(),
+                now_epoch,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_turn_record(&self, turn: NewTurnRecord<'_>) -> Result<(), VaultError> {
+        let clean_prompt = redact_sensitive_text(turn.user_prompt);
+        self.conn.execute(
+            "INSERT INTO turns (
+                turn_id, thread_id, seq, profile_id, harness, user_prompt, status, started_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
+            params![
+                turn.turn_id,
+                turn.thread_id,
+                turn.seq,
+                turn.profile_id,
+                turn.harness.as_str(),
+                clean_prompt,
+                turn.started_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a turn event after applying `redact_sensitive_text` to prevent secret leakage.
+    pub fn append_turn_event(
+        &self,
+        turn_id: &str,
+        thread_id: &str,
+        event_kind: &str,
+        payload_json: &str,
+        created_at: i64,
+    ) -> Result<(), VaultError> {
+        let sanitized = redact_sensitive_text(payload_json);
+        self.conn.execute(
+            "INSERT INTO turn_events (turn_id, thread_id, event_kind, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![turn_id, thread_id, event_kind, sanitized, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Index sanitized turn text into FTS5 trigram storage, capped at `8,192` chars.
+    pub fn index_turn_fts(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+    ) -> Result<(), VaultError> {
+        let sanitized = redact_sensitive_text(text);
+        let clipped = truncate_chars(&sanitized, MAX_FTS_INDEX_CHARS);
+        self.conn.execute(
+            "INSERT INTO turns_fts (thread_id, turn_id, searchable_text) VALUES (?1, ?2, ?3)",
+            params![thread_id, turn_id, clipped],
+        )?;
+        Ok(())
+    }
+
+    /// Search `turns_fts` safely using quoted trigram `MATCH` (or `LIKE` for 1–2 char queries).
+    pub fn search_turns_fts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>, VaultError> {
+        let sanitized: String = query
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"')
+            .collect();
+        let trimmed = sanitized.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_rows = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+
+        if trimmed.chars().count() < 3 {
+            let pattern = format!("%{}%", escape_like(trimmed));
+            let mut stmt = self.conn.prepare(
+                "SELECT thread_id, turn_id, searchable_text
+                 FROM turns_fts
+                 WHERE searchable_text LIKE ?1 ESCAPE '\\'
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, max_rows], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            return Ok(out);
+        }
+
+        let match_expr = format!("\"{trimmed}\"");
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, turn_id, searchable_text
+             FROM turns_fts
+             WHERE turns_fts MATCH ?1
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![match_expr, max_rows], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+type RawProfileRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    i64,
+    i64,
+    String,
+    Option<i64>,
+    Option<String>,
+    i64,
+);
+
+fn map_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn decode_profile_row(raw: RawProfileRow) -> Result<LoginProfileRecord, VaultError> {
+    let (
+        profile_id,
+        harness_raw,
+        label,
+        node_id,
+        capsule_dir,
+        priority_rank,
+        max_concurrent,
+        active_leases,
+        state_raw,
+        cooldown_until,
+        last_error,
+        updated_at,
+    ) = raw;
+    Ok(LoginProfileRecord {
+        profile_id,
+        harness: harness_raw.parse::<HarnessKind>()?,
+        label,
+        node_id,
+        capsule_dir,
+        priority_rank,
+        max_concurrent: u32::try_from(max_concurrent.max(0)).unwrap_or(0),
+        active_leases: u32::try_from(active_leases.max(0)).unwrap_or(0),
+        state: state_raw.parse::<AccountState>()?,
+        cooldown_until,
+        last_error,
+        updated_at,
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+fn escape_like(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn seed_node_and_profile(store: &VaultStore, profile_id: &str) {
+        store
+            .upsert_node(&NodeSnapshot {
+                node_id: "local".into(),
+                hostname: "saif-group".into(),
+                magic_dns: "saif-group.tail55b8e3.ts.net".into(),
+                tailscale_ip: "100.85.55.67".into(),
+                os: "linux".into(),
+                total_ram_mb: 7623,
+                avail_ram_mb: 5889,
+                active_sessions: 0,
+                max_sessions: 4,
+                status: NodeStatus::Online,
+                last_heartbeat_at: 1_700_000_000,
+            })
+            .unwrap();
+        store
+            .upsert_profile(&LoginProfileRecord {
+                profile_id: profile_id.into(),
+                harness: HarnessKind::Agy,
+                label: "Primary".into(),
+                node_id: "local".into(),
+                capsule_dir: "/tmp/capsules/agy-01".into(),
+                priority_rank: 10,
+                max_concurrent: 1,
+                active_leases: 0,
+                state: AccountState::Active,
+                cooldown_until: None,
+                last_error: None,
+                updated_at: 1_700_000_000,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn wal_mode_atomic_leases_and_redacted_turn_events() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let mut store = VaultStore::open(&db_path).unwrap();
+        assert_eq!(store.journal_mode().unwrap().to_lowercase(), "wal");
+
+        seed_node_and_profile(&store, "agy-01");
+        assert!(store.try_acquire_lease("agy-01", 1_700_000_010).unwrap());
+        assert!(!store.try_acquire_lease("agy-01", 1_700_000_011).unwrap());
+        store.release_lease("agy-01", 1_700_000_012).unwrap();
+        assert!(store.try_acquire_lease("agy-01", 1_700_000_013).unwrap());
+
+        store
+            .record_quota_snapshots(
+                "agy-01",
+                &[QuotaBucket {
+                    group_name: "Gemini Models".into(),
+                    bucket_id: "gemini-5h".into(),
+                    bucket_name: "Five Hour Limit Remaining".into(),
+                    window_label: "5h".into(),
+                    remaining_fraction: 0.517,
+                    reset_time: Some("2026-12-03T08:00:00Z".into()),
+                }],
+                1_700_000_020,
+            )
+            .unwrap();
+        let latest = store.latest_quota_for_profile("agy-01").unwrap();
+        assert_eq!(latest.len(), 1);
+        assert!((latest[0].remaining_fraction - 0.517).abs() < 1e-6);
+
+        store
+            .upsert_thread_record(
+                "thr-1",
+                "Test thread",
+                "/repo",
+                "/wt",
+                "saif/test",
+                "deadbeef",
+                "local",
+                Some("agy-01"),
+                HarnessKind::Agy,
+                1_700_000_030,
+            )
+            .unwrap();
+        store
+            .insert_turn_record(NewTurnRecord {
+                turn_id: "turn-1",
+                thread_id: "thr-1",
+                seq: 1,
+                profile_id: "agy-01",
+                harness: HarnessKind::Agy,
+                user_prompt: "Run with --token supersecret",
+                started_at: 1_700_000_031,
+            })
+            .unwrap();
+        store
+            .append_turn_event(
+                "turn-1",
+                "thr-1",
+                "tool_result",
+                "{\"out\":\"Authorization: Bearer my-super-secret-jwt-1234\"}",
+                1_700_000_032,
+            )
+            .unwrap();
+        store
+            .index_turn_fts(
+                "thr-1",
+                "turn-1",
+                "migrated auth handler with Bearer secret1234567890",
+            )
+            .unwrap();
+
+        let hits = store.search_turns_fts("migrated auth", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].2.contains("secret1234567890"));
+    }
+}

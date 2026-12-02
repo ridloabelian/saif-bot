@@ -1,0 +1,9 @@
+{"id":"AG-01","kind":"meminfo_parse","raw":"MemTotal:        7806868 kB\nMemFree:          322564 kB\nMemAvailable:    5994888 kB\nSwapTotal:       2035708 kB\nSwapFree:        1340936 kB\n","expected_total_mb":7623,"expected_avail_mb":5854}
+{"id":"AG-02","kind":"classify_mcp","entry":{"url":"https://mcp.context7.com/mcp"},"expected_kind":"remote-http","expected_mb":0}
+{"id":"AG-03","kind":"classify_mcp","entry":{"command":"/home/ridlo/.local/bin/github-mcp-server","args":["stdio"]},"expected_kind":"native-or-python","expected_mb":20}
+{"id":"AG-04","kind":"classify_mcp","entry":{"command":"npm","args":["exec","@cloudflare/mcp-server-cloudflare"]},"expected_kind":"npx-wrapper","expected_mb":140}
+{"id":"AG-05","kind":"evaluate_admission","harness":"agy","avail_mb":5854,"full_mcp_mb":200,"slim_mcp_mb":60,"has_npx":true,"peers":[],"expected_decision":"admit_local"}
+{"id":"AG-06","kind":"evaluate_admission","harness":"agy","avail_mb":1500,"full_mcp_mb":200,"slim_mcp_mb":60,"has_npx":true,"peers":[],"expected_decision":"admit_slim_mcp"}
+{"id":"AG-07","kind":"evaluate_admission","harness":"agy","avail_mb":1100,"full_mcp_mb":200,"slim_mcp_mb":60,"has_npx":true,"peers":[{"node_id":"gmktec","avail_ram_mb":16000,"status":"online"}],"expected_decision":"offload_remote","expected_peer":"gmktec"}
+{"id":"AG-08","kind":"evaluate_admission","harness":"agy","avail_mb":1150,"full_mcp_mb":200,"slim_mcp_mb":60,"has_npx":true,"peers":[],"expected_decision":"reject_backpressure","expected_suggested_harness":"saif_acp"}
+{"id":"AG-09","kind":"evaluate_admission","harness":"saif_acp","avail_mb":900,"full_mcp_mb":200,"slim_mcp_mb":60,"has_npx":true,"peers":[],"expected_decision":"reject_backpressure","expected_suggested_harness":null}
