@@ -180,3 +180,173 @@ fn guard_mcp_audit_strict_exits_2_on_warning() {
         .unwrap();
     assert!(ok.status.success());
 }
+
+#[test]
+fn thread_worktree_diff_annotate_export_patch_and_stop_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("saif-bot-home");
+    let repo = tmp.path().join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert!(Command::new("git")
+        .args(["init", repo.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "add", "README.md"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "-c",
+            "user.name=Ridlo Abelian",
+            "-c",
+            "user.email=ridlofalaky@gmail.com",
+            "commit",
+            "-m",
+            "init",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let new_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "new",
+            repo.to_str().unwrap(),
+            "--title",
+            "Wave 2 Feature",
+            "--harness",
+            "saif-acp",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let nv: Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    let thread_id = nv["thread"]["thread_id"].as_str().unwrap().to_string();
+    let wt_path = std::path::PathBuf::from(nv["thread"]["worktree_path"].as_str().unwrap());
+    assert!(wt_path.is_dir());
+
+    // Modify tracked file and add a forbidden `.env.local` in worktree
+    fs::write(wt_path.join("README.md"), "# demo\nline two\n").unwrap();
+    fs::write(wt_path.join(".env.local"), "SECRET=skip_me\n").unwrap();
+
+    let diff_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "diff",
+            &thread_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let dv: Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(dv["diff"]["files"][0]["new_path"], "README.md");
+
+    let ann_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "annotate",
+            &thread_id,
+            "--file",
+            "README.md",
+            "--hunk",
+            "@@ -1 +1,2 @@",
+            "--new-line",
+            "2",
+            "--comment",
+            "Clarify quickstart instructions",
+        ])
+        .output()
+        .unwrap();
+    assert!(ann_out.status.success());
+
+    let rev_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "review-prompt",
+            &thread_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(rev_out.status.success());
+    let rv: Value = serde_json::from_slice(&rev_out.stdout).unwrap();
+    assert_eq!(rv["draft_count"], 1);
+    assert!(rv["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Clarify quickstart instructions"));
+
+    let bundle_path = tmp.path().join("thread_bundle.tar.gz");
+    let exp_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "export-patch",
+            &thread_id,
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let ev: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert!(ev["blocked_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == ".env.local"));
+    assert!(ev["included_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "README.md"));
+    assert!(bundle_path.is_file());
+
+    let stop_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "stop",
+            &thread_id,
+            "--prune-worktree",
+            "--delete-branch",
+        ])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    assert!(!wt_path.exists());
+}

@@ -7,10 +7,19 @@ authors.workspace = true
 
 [dependencies]
 saif-bot-core = { path = "../saif-bot-core" }
+saif-bot-vault = { path = "../saif-bot-vault" }
+saif-bot-git = { path = "../saif-bot-git" }
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+portable-pty.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

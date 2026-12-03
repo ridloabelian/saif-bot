@@ -1,0 +1,10 @@
+{"id":"PT-01","kind":"vt100","cols":20,"rows":4,"chunks":["hello\u001b[32m world\r\n","line2"],"expected_lines":["hello world","line2","",""]}
+{"id":"PT-02","kind":"vt100","cols":16,"rows":3,"chunks":["abcd\u001b[2;3HXY"],"expected_lines":["abcd","  XY",""]}
+{"id":"PT-03","kind":"vt100","cols":16,"rows":3,"chunks":["123456\u001b[1;3H\u001b[K"],"expected_lines":["12","",""]}
+{"id":"PT-04","kind":"vt100","cols":16,"rows":2,"chunks":["\u001b]0;Title\u0007ok\u001b[?25h!"],"expected_lines":["ok!",""]}
+{"id":"PT-05","kind":"vt100","cols":10,"rows":2,"chunks":["line1\r\nline2\r\nline3"],"expected_lines":["line2","line3"]}
+{"id":"PT-06","kind":"resize_frame","cols":132,"rows":42,"expected_frame":"\u001b[RESIZE:132;42]"}
+{"id":"PT-07","kind":"inbox","signals":{"has_pending_approval":false,"auth_expired":false,"turn_running":true,"last_stop_reason":null,"unread_completion":false,"pty_tail_line":"Proceed? [y/N]","pty_idle_ms":2500},"expected_state":"needs_you"}
+{"id":"PT-08","kind":"inbox","signals":{"has_pending_approval":false,"auth_expired":false,"turn_running":true,"last_stop_reason":null,"unread_completion":false,"pty_tail_line":"Compiling crate 12/40","pty_idle_ms":100},"expected_state":"working"}
+{"id":"PT-09","kind":"inbox","signals":{"has_pending_approval":false,"auth_expired":false,"turn_running":false,"last_stop_reason":"end_turn","unread_completion":false,"pty_tail_line":"","pty_idle_ms":0},"expected_state":"done"}
+{"id":"PT-10","kind":"inbox","signals":{"has_pending_approval":false,"auth_expired":false,"turn_running":false,"last_stop_reason":null,"unread_completion":false,"pty_tail_line":"","pty_idle_ms":0},"expected_state":"idle"}

@@ -1,11 +1,14 @@
 use saif_bot_conformance::cases_dir;
 use saif_bot_core::{
-    is_forbidden_migration_path, redact_sensitive_text, FallbackChainPolicy, GuardConfig,
-    HarnessKind, LoginProfileRecord, NodeSnapshot, NodeStatus,
+    format_resize_frame, is_forbidden_migration_path, parse_resize_frame, redact_sensitive_text,
+    DiffAnnotationPayload, FallbackChainPolicy, GuardConfig, HarnessKind, LoginProfileRecord,
+    NodeSnapshot, NodeStatus, TerminalScreenBuffer,
 };
+use saif_bot_git::{format_diff_review_prompt, parse_unified_diff, DiffLineKind};
 use saif_bot_runtime::{
     classify_server_entry, parse_proc_meminfo, AdmissionDecision, ConfiguredMcpServer,
-    HostMemorySnapshot, McpAuditReport, McpAuditSummary, McpConfigReport, McpServerKind, SaifGuard,
+    HostMemorySnapshot, InboxDetector, InboxSignals, McpAuditReport, McpAuditSummary,
+    McpConfigReport, McpServerKind, SaifGuard,
 };
 use saif_bot_vault::{
     classify_quota_state, parse_agy_usage_json, CandidateProfile, FailureSignal, FallbackFsm,
@@ -286,6 +289,112 @@ fn replay_admission_guard_suite() {
                 {
                     let got = suggested_harness.map(|h| h.as_str());
                     assert_eq!(got, row["expected_suggested_harness"].as_str(), "case {id}");
+                }
+            }
+            other => panic!("unexpected kind {other} in {id}"),
+        }
+    }
+}
+
+#[test]
+fn replay_pty_vt100_and_inbox_suite() {
+    let rows = load_jsonl("pty_vt100_replay.jsonl");
+    assert!(rows.len() >= 8);
+
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        match row["kind"].as_str().unwrap() {
+            "vt100" => {
+                let cols = row["cols"].as_u64().unwrap() as u16;
+                let rows_n = row["rows"].as_u64().unwrap() as u16;
+                let mut buf = TerminalScreenBuffer::new(cols, rows_n);
+                for chunk in row["chunks"].as_array().unwrap() {
+                    buf.feed_text(chunk.as_str().unwrap());
+                }
+                let expected: Vec<String> = row["expected_lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(buf.render_lines(), expected, "case {id}");
+            }
+            "resize_frame" => {
+                let cols = row["cols"].as_u64().unwrap() as u16;
+                let rows_n = row["rows"].as_u64().unwrap() as u16;
+                let frame = format_resize_frame(cols, rows_n);
+                assert_eq!(frame, row["expected_frame"].as_str().unwrap(), "case {id}");
+                assert_eq!(
+                    parse_resize_frame(&frame),
+                    Some((cols, rows_n)),
+                    "case {id}"
+                );
+            }
+            "inbox" => {
+                let signals: InboxSignals =
+                    serde_json::from_value(row["signals"].clone()).expect("signals");
+                let got = InboxDetector::classify(&signals);
+                assert_eq!(
+                    got.as_str(),
+                    row["expected_state"].as_str().unwrap(),
+                    "case {id}"
+                );
+            }
+            other => panic!("unexpected kind {other} in {id}"),
+        }
+    }
+}
+
+#[test]
+fn replay_diff_annotations_suite() {
+    let rows = load_jsonl("diff_annotations.jsonl");
+    assert!(rows.len() >= 6);
+
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        match row["kind"].as_str().unwrap() {
+            "parse_diff" => {
+                let parsed = parse_unified_diff(row["raw"].as_str().unwrap());
+                assert_eq!(
+                    parsed.files.len(),
+                    row["expected_files"].as_u64().unwrap() as usize,
+                    "case {id}"
+                );
+                assert_eq!(
+                    parsed.files[0].new_path,
+                    row["expected_first_path"].as_str().unwrap(),
+                    "case {id}"
+                );
+                let hunk = &parsed.files[0].hunks[0];
+                assert_eq!(
+                    hunk.header,
+                    row["expected_first_hunk"].as_str().unwrap(),
+                    "case {id}"
+                );
+                let first_add = hunk
+                    .lines
+                    .iter()
+                    .find(|l| l.kind == DiffLineKind::Add)
+                    .expect("has add line");
+                assert_eq!(
+                    first_add.new_line,
+                    Some(row["expected_add_line"].as_u64().unwrap() as u32),
+                    "case {id}"
+                );
+            }
+            "review_xml" => {
+                let tid = row["thread_id"].as_str().unwrap();
+                let branch = row["branch"].as_str().unwrap();
+                let anns: Vec<DiffAnnotationPayload> =
+                    serde_json::from_value(row["annotations"].clone()).expect("annotations");
+                let xml = format_diff_review_prompt(tid, branch, &anns);
+                for needle in row["must_contain"].as_array().unwrap() {
+                    let s = needle.as_str().unwrap();
+                    assert!(xml.contains(s), "case {id} missing '{s}' in {xml}");
+                }
+                for forbidden in row["must_not_contain"].as_array().unwrap() {
+                    let s = forbidden.as_str().unwrap();
+                    assert!(!xml.contains(s), "case {id} leaked '{s}' in {xml}");
                 }
             }
             other => panic!("unexpected kind {other} in {id}"),

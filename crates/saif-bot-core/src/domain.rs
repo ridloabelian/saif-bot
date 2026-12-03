@@ -14,6 +14,8 @@ pub enum DomainError {
     UnknownInboxState(String),
     #[error("unknown node status: '{0}'")]
     UnknownNodeStatus(String),
+    #[error("unknown thread mode: '{0}'")]
+    UnknownThreadMode(String),
     #[error("quota bucket '{bucket_id}' has invalid remaining_fraction: {value}")]
     InvalidQuotaFraction { bucket_id: String, value: String },
 }
@@ -214,6 +216,33 @@ impl FromStr for NodeStatus {
 pub enum ThreadMode {
     Chat,
     Terminal,
+}
+
+impl ThreadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+impl fmt::Display for ThreadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThreadMode {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chat" => Ok(Self::Chat),
+            "terminal" => Ok(Self::Terminal),
+            other => Err(DomainError::UnknownThreadMode(other.to_string())),
+        }
+    }
 }
 
 /// High-risk action classes gated by `ApprovalBroker`.

@@ -1,8 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use saif_bot_core::{
-    redact_sensitive_text, AccountState, HarnessKind, LoginProfileRecord, NodeSnapshot, NodeStatus,
-    QuotaBucket,
+    redact_sensitive_text, AccountState, HarnessKind, InboxState, LoginProfileRecord, NodeSnapshot,
+    NodeStatus, QuotaBucket, ThreadMode, ThreadSummary,
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -176,6 +177,81 @@ pub struct NewTurnRecord<'a> {
     pub harness: HarnessKind,
     pub user_prompt: &'a str,
     pub started_at: i64,
+}
+
+/// Full persisted thread row stored in SQLite WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRecord {
+    pub thread_id: String,
+    pub title: String,
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub branch_name: String,
+    pub base_commit_sha: String,
+    pub allocated_port: Option<u16>,
+    pub owner_node_id: String,
+    pub active_profile_id: Option<String>,
+    pub harness: HarnessKind,
+    pub external_session_id: Option<String>,
+    pub inbox_state: InboxState,
+    pub mode_preference: ThreadMode,
+    pub pty_socket_path: Option<String>,
+    pub migrated_to_node: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl ThreadRecord {
+    pub fn to_summary(&self) -> ThreadSummary {
+        ThreadSummary {
+            thread_id: self.thread_id.clone(),
+            title: self.title.clone(),
+            repo_root: self.repo_root.clone(),
+            worktree_path: self.worktree_path.clone(),
+            branch_name: self.branch_name.clone(),
+            owner_node_id: self.owner_node_id.clone(),
+            active_profile_id: self.active_profile_id.clone(),
+            harness: self.harness,
+            inbox_state: self.inbox_state,
+            mode_preference: self.mode_preference,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Parameters for creating a new thread row in `threads`.
+#[derive(Debug, Clone, Copy)]
+pub struct NewThreadRecord<'a> {
+    pub thread_id: &'a str,
+    pub title: &'a str,
+    pub repo_root: &'a str,
+    pub worktree_path: &'a str,
+    pub branch_name: &'a str,
+    pub base_commit_sha: &'a str,
+    pub allocated_port: Option<u16>,
+    pub owner_node_id: &'a str,
+    pub active_profile_id: Option<&'a str>,
+    pub harness: HarnessKind,
+    pub inbox_state: InboxState,
+    pub mode_preference: ThreadMode,
+    pub pty_socket_path: Option<&'a str>,
+    pub created_at: i64,
+}
+
+/// Line-anchored diff annotation persisted in `diff_annotations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAnnotationRecord {
+    pub annotation_id: String,
+    pub thread_id: String,
+    pub file_path: String,
+    pub hunk_header: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub line_side: String,
+    pub comment: String,
+    pub dispatched_turn_id: Option<String>,
+    pub status: String,
+    pub created_at: i64,
 }
 
 impl VaultStore {
@@ -553,6 +629,266 @@ impl VaultStore {
         Ok(())
     }
 
+    pub fn create_thread(&self, t: NewThreadRecord<'_>) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO threads (
+                thread_id, title, repo_root, worktree_path, branch_name, base_commit_sha,
+                allocated_port, owner_node_id, active_profile_id, harness, external_session_id,
+                inbox_state, mode_preference, pty_socket_path, migrated_to_node,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, NULL, ?14, ?14)",
+            params![
+                t.thread_id,
+                t.title,
+                t.repo_root,
+                t.worktree_path,
+                t.branch_name,
+                t.base_commit_sha,
+                t.allocated_port.map(i64::from),
+                t.owner_node_id,
+                t.active_profile_id,
+                t.harness.as_str(),
+                t.inbox_state.as_str(),
+                t.mode_preference.as_str(),
+                t.pty_socket_path,
+                t.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, title, repo_root, worktree_path, branch_name, base_commit_sha,
+                    allocated_port, owner_node_id, active_profile_id, harness, external_session_id,
+                    inbox_state, mode_preference, pty_socket_path, migrated_to_node,
+                    created_at, updated_at
+             FROM threads
+             WHERE thread_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![thread_id], map_thread_row)
+            .optional()?;
+        match row {
+            Some(raw) => Ok(Some(decode_thread_row(raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, title, repo_root, worktree_path, branch_name, base_commit_sha,
+                    allocated_port, owner_node_id, active_profile_id, harness, external_session_id,
+                    inbox_state, mode_preference, pty_socket_path, migrated_to_node,
+                    created_at, updated_at
+             FROM threads
+             ORDER BY updated_at DESC, thread_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_thread_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(decode_thread_row(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_thread_state(
+        &self,
+        thread_id: &str,
+        inbox_state: InboxState,
+        active_profile_id: Option<&str>,
+        external_session_id: Option<&str>,
+        pty_socket_path: Option<&str>,
+        updated_at: i64,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE threads
+             SET inbox_state = ?2,
+                 active_profile_id = COALESCE(?3, active_profile_id),
+                 external_session_id = COALESCE(?4, external_session_id),
+                 pty_socket_path = COALESCE(?5, pty_socket_path),
+                 updated_at = ?6
+             WHERE thread_id = ?1",
+            params![
+                thread_id,
+                inbox_state.as_str(),
+                active_profile_id,
+                external_session_id,
+                pty_socket_path,
+                updated_at,
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn update_thread_harness_and_profile(
+        &self,
+        thread_id: &str,
+        harness: HarnessKind,
+        active_profile_id: &str,
+        external_session_id: Option<&str>,
+        updated_at: i64,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE threads
+             SET harness = ?2,
+                 active_profile_id = ?3,
+                 external_session_id = ?4,
+                 updated_at = ?5
+             WHERE thread_id = ?1",
+            params![
+                thread_id,
+                harness.as_str(),
+                active_profile_id,
+                external_session_id,
+                updated_at,
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn finish_turn(
+        &self,
+        turn_id: &str,
+        status: &str,
+        stop_reason: Option<&str>,
+        fallback_count: u32,
+        checkpoint_summary: Option<&str>,
+        finished_at: i64,
+    ) -> Result<usize, VaultError> {
+        let clean_summary = checkpoint_summary.map(redact_sensitive_text);
+        let changed = self.conn.execute(
+            "UPDATE turns
+             SET status = ?2,
+                 stop_reason = ?3,
+                 fallback_count = ?4,
+                 checkpoint_summary = ?5,
+                 finished_at = ?6
+             WHERE turn_id = ?1",
+            params![
+                turn_id,
+                status,
+                stop_reason,
+                i64::from(fallback_count),
+                clean_summary,
+                finished_at,
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn add_diff_annotation(&self, ann: &DiffAnnotationRecord) -> Result<(), VaultError> {
+        let clean_comment = redact_sensitive_text(&ann.comment);
+        self.conn.execute(
+            "INSERT INTO diff_annotations (
+                annotation_id, thread_id, file_path, hunk_header, old_line, new_line,
+                line_side, comment, dispatched_turn_id, status, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                ann.annotation_id,
+                ann.thread_id,
+                ann.file_path,
+                ann.hunk_header,
+                ann.old_line.map(i64::from),
+                ann.new_line.map(i64::from),
+                ann.line_side,
+                clean_comment,
+                ann.dispatched_turn_id,
+                ann.status,
+                ann.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_diff_annotations(
+        &self,
+        thread_id: &str,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<DiffAnnotationRecord>, VaultError> {
+        let mut stmt = match status_filter {
+            Some(_) => self.conn.prepare(
+                "SELECT annotation_id, thread_id, file_path, hunk_header, old_line, new_line,
+                        line_side, comment, dispatched_turn_id, status, created_at
+                 FROM diff_annotations
+                 WHERE thread_id = ?1 AND status = ?2
+                 ORDER BY created_at ASC, annotation_id ASC",
+            )?,
+            None => self.conn.prepare(
+                "SELECT annotation_id, thread_id, file_path, hunk_header, old_line, new_line,
+                        line_side, comment, dispatched_turn_id, status, created_at
+                 FROM diff_annotations
+                 WHERE thread_id = ?1
+                 ORDER BY created_at ASC, annotation_id ASC",
+            )?,
+        };
+
+        let mapper = |row: &rusqlite::Row<'_>| {
+            let old_line: Option<i64> = row.get(4)?;
+            let new_line: Option<i64> = row.get(5)?;
+            Ok(DiffAnnotationRecord {
+                annotation_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                file_path: row.get(2)?,
+                hunk_header: row.get(3)?,
+                old_line: old_line.and_then(|v| u32::try_from(v).ok()),
+                new_line: new_line.and_then(|v| u32::try_from(v).ok()),
+                line_side: row.get(6)?,
+                comment: row.get(7)?,
+                dispatched_turn_id: row.get(8)?,
+                status: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        };
+
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let rows = stmt.query_map(params![thread_id, status], mapper)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let rows = stmt.query_map(params![thread_id], mapper)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_annotations_sent(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE diff_annotations
+             SET status = 'sent',
+                 dispatched_turn_id = ?2
+             WHERE thread_id = ?1 AND status = 'draft'",
+            params![thread_id, turn_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn allocated_ports(&self) -> Result<Vec<u16>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT allocated_port
+             FROM threads
+             WHERE allocated_port IS NOT NULL
+               AND migrated_to_node IS NULL
+             ORDER BY allocated_port ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(port) = u16::try_from(r?) {
+                out.push(port);
+            }
+        }
+        Ok(out)
+    }
+
     /// Persist a turn event after applying `redact_sensitive_text` to prevent secret leakage.
     pub fn append_turn_event(
         &self,
@@ -709,6 +1045,89 @@ fn truncate_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+type RawThreadRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawThreadRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+    ))
+}
+
+fn decode_thread_row(raw: RawThreadRow) -> Result<ThreadRecord, VaultError> {
+    let (
+        thread_id,
+        title,
+        repo_root,
+        worktree_path,
+        branch_name,
+        base_commit_sha,
+        allocated_port,
+        owner_node_id,
+        active_profile_id,
+        harness_raw,
+        external_session_id,
+        inbox_state_raw,
+        mode_raw,
+        pty_socket_path,
+        migrated_to_node,
+        created_at,
+        updated_at,
+    ) = raw;
+    Ok(ThreadRecord {
+        thread_id,
+        title,
+        repo_root,
+        worktree_path,
+        branch_name,
+        base_commit_sha,
+        allocated_port: allocated_port.and_then(|p| u16::try_from(p).ok()),
+        owner_node_id,
+        active_profile_id,
+        harness: harness_raw.parse::<HarnessKind>()?,
+        external_session_id,
+        inbox_state: inbox_state_raw.parse::<InboxState>()?,
+        mode_preference: mode_raw.parse::<ThreadMode>()?,
+        pty_socket_path,
+        migrated_to_node,
+        created_at,
+        updated_at,
+    })
+}
+
 fn escape_like(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -830,5 +1249,98 @@ mod tests {
         let hits = store.search_turns_fts("migrated auth", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(!hits[0].2.contains("secret1234567890"));
+    }
+
+    #[test]
+    fn thread_crud_finish_turn_diff_annotations_and_ports() {
+        let store = VaultStore::open_in_memory().unwrap();
+        seed_node_and_profile(&store, "agy-01");
+
+        store
+            .create_thread(NewThreadRecord {
+                thread_id: "thr-w2",
+                title: "Wave 2 thread",
+                repo_root: "/repo",
+                worktree_path: "/tmp/wt/thr-w2",
+                branch_name: "saif/wave2",
+                base_commit_sha: "abc123",
+                allocated_port: Some(41000),
+                owner_node_id: "local",
+                active_profile_id: Some("agy-01"),
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Idle,
+                mode_preference: ThreadMode::Chat,
+                pty_socket_path: Some("/tmp/thr-w2.sock"),
+                created_at: 100,
+            })
+            .unwrap();
+
+        let got = store.get_thread("thr-w2").unwrap().unwrap();
+        assert_eq!(got.allocated_port, Some(41000));
+        assert_eq!(store.allocated_ports().unwrap(), vec![41000]);
+
+        store
+            .update_thread_state(
+                "thr-w2",
+                InboxState::Working,
+                None,
+                Some("acp-99"),
+                None,
+                110,
+            )
+            .unwrap();
+        let got2 = store.get_thread("thr-w2").unwrap().unwrap();
+        assert_eq!(got2.inbox_state, InboxState::Working);
+        assert_eq!(got2.external_session_id.as_deref(), Some("acp-99"));
+
+        store
+            .insert_turn_record(NewTurnRecord {
+                turn_id: "t-1",
+                thread_id: "thr-w2",
+                seq: 1,
+                profile_id: "agy-01",
+                harness: HarnessKind::Agy,
+                user_prompt: "fix auth",
+                started_at: 111,
+            })
+            .unwrap();
+        store
+            .finish_turn(
+                "t-1",
+                "completed",
+                Some("end_turn"),
+                1,
+                Some("done with --token secret123"),
+                120,
+            )
+            .unwrap();
+
+        store
+            .add_diff_annotation(&DiffAnnotationRecord {
+                annotation_id: "ann-1".into(),
+                thread_id: "thr-w2".into(),
+                file_path: "src/lib.rs".into(),
+                hunk_header: "@@ -1,3 +1,4 @@".into(),
+                old_line: None,
+                new_line: Some(3),
+                line_side: "add".into(),
+                comment: "avoid --api-key sk-ant-secret1234567890 here".into(),
+                dispatched_turn_id: None,
+                status: "draft".into(),
+                created_at: 121,
+            })
+            .unwrap();
+
+        let drafts = store
+            .list_diff_annotations("thr-w2", Some("draft"))
+            .unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert!(!drafts[0].comment.contains("sk-ant-secret1234567890"));
+        assert_eq!(store.mark_annotations_sent("thr-w2", "t-1").unwrap(), 1);
+        assert!(store
+            .list_diff_annotations("thr-w2", Some("draft"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.list_threads().unwrap().len(), 1);
     }
 }

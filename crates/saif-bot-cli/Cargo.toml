@@ -12,13 +12,16 @@ path = "src/main.rs"
 [dependencies]
 saif-bot-core = { path = "../saif-bot-core" }
 saif-bot-vault = { path = "../saif-bot-vault" }
+saif-bot-git = { path = "../saif-bot-git" }
 saif-bot-runtime = { path = "../saif-bot-runtime" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

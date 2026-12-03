@@ -2,22 +2,28 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use saif_bot_core::{
-    load_or_default_config, resolve_home_dir, AccountState, HarnessKind, LoginProfileRecord,
-    NodeSnapshot, NodeStatus, SaifBotConfig,
+    load_or_default_config, resolve_home_dir, AccountState, DiffAnnotationPayload, HarnessKind,
+    InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus, SaifBotConfig, ThreadMode,
+};
+use saif_bot_git::{
+    collect_worktree_diff, export_clean_patch_bundle, format_diff_review_prompt, WorktreeManager,
 };
 use saif_bot_runtime::harness_probe::resolve_binary_path;
 use saif_bot_runtime::{
-    probe_local_binaries, read_host_memory, run_mcp_audit, run_mcp_audit_optional,
-    AdmissionDecision, BinaryProbe, HostMemorySnapshot, McpAuditReport, SaifGuard,
+    probe_local_binaries, read_host_memory, run_headless_agy_login, run_mcp_audit,
+    run_mcp_audit_optional, AdmissionDecision, BinaryProbe, HostMemorySnapshot, McpAuditReport,
+    SaifGuard,
 };
 use saif_bot_vault::{
     classify_quota_state, parse_agy_usage_json, CandidateProfile, CapsuleLayout, CapsuleManager,
-    FallbackFsm, SecretScope, VaultStore,
+    DiffAnnotationRecord, FallbackFsm, NewThreadRecord, SecretScope, VaultStore,
 };
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,6 +52,8 @@ enum TopCommand {
     Guard(GuardArgs),
     /// Manage isolated LoginProfile capsules, quotas, and fallback rotation
     Profile(ProfileArgs),
+    /// Manage isolated git worktrees, unified diffs, annotations, and clean patch bundles
+    Thread(ThreadArgs),
 }
 
 #[derive(Debug, Args)]
@@ -123,6 +131,76 @@ enum ProfileCommand {
         #[arg(long)]
         exclude: Option<String>,
     },
+    /// Run headless `agy acp --login` with `BROWSER=true` and print captured OAuth URL
+    Login {
+        id: String,
+        #[arg(long, default_value_t = 90)]
+        timeout_secs: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ThreadArgs {
+    #[command(subcommand)]
+    command: ThreadCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ThreadCommand {
+    /// Provision an isolated git worktree + port range and register a thread in SQLite WAL
+    New(ThreadNewArgs),
+    /// List managed threads with Inbox state, harness, profile, port, and branch
+    List,
+    /// Inspect unified git diff inside a thread's isolated worktree
+    Diff { thread_id: String },
+    /// Attach a line-anchored review annotation onto a thread's worktree diff
+    Annotate(ThreadAnnotateArgs),
+    /// Render `<diff_review>` prompt XML from draft annotations
+    ReviewPrompt { thread_id: String },
+    /// Export a clean `< 50 MiB` migration `.tar.gz` patch bundle excluding `.env*` & secrets
+    ExportPatch {
+        thread_id: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Mark a thread Idle and optionally prune its worktree/branch
+    Stop {
+        thread_id: String,
+        #[arg(long)]
+        prune_worktree: bool,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ThreadNewArgs {
+    repo_path: PathBuf,
+    #[arg(long)]
+    title: String,
+    #[arg(long, default_value = "agy")]
+    harness: String,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long, default_value = "local")]
+    node_id: String,
+}
+
+#[derive(Debug, Args)]
+struct ThreadAnnotateArgs {
+    thread_id: String,
+    #[arg(long)]
+    file: String,
+    #[arg(long)]
+    hunk: String,
+    #[arg(long)]
+    old_line: Option<u32>,
+    #[arg(long)]
+    new_line: Option<u32>,
+    #[arg(long, default_value = "add")]
+    side: String,
+    #[arg(long)]
+    comment: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -229,6 +307,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             ProfileCommand::Next { exclude } => {
                 cmd_profile_next(&home, &cfg, exclude.as_deref(), json)
             }
+            ProfileCommand::Login { id, timeout_secs } => {
+                cmd_profile_login(&home, &id, timeout_secs, json)
+            }
+        },
+        TopCommand::Thread(t) => match t.command {
+            ThreadCommand::New(args) => cmd_thread_new(&home, args, json),
+            ThreadCommand::List => cmd_thread_list(&home, json),
+            ThreadCommand::Diff { thread_id } => cmd_thread_diff(&home, &thread_id, json),
+            ThreadCommand::Annotate(args) => cmd_thread_annotate(&home, args, json),
+            ThreadCommand::ReviewPrompt { thread_id } => {
+                cmd_thread_review_prompt(&home, &thread_id, json)
+            }
+            ThreadCommand::ExportPatch { thread_id, out } => {
+                cmd_thread_export_patch(&home, &thread_id, &out, json)
+            }
+            ThreadCommand::Stop {
+                thread_id,
+                prune_worktree,
+                delete_branch,
+            } => cmd_thread_stop(&home, &thread_id, prune_worktree, delete_branch, json),
         },
     }
 }
@@ -817,6 +915,362 @@ fn cmd_profile_next(
             ),
             None => println!("(no eligible fallback profile)"),
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_login(home: &Path, id: &str, timeout_secs: u64, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let profile = store
+        .get_profile(id)?
+        .with_context(|| format!("profile '{id}' not found"))?;
+    if profile.harness != HarnessKind::Agy {
+        bail!(
+            "profile '{}' uses harness '{}' (`profile login` currently drives headless `agy acp --login`)",
+            profile.profile_id,
+            profile.harness
+        );
+    }
+
+    let agy_bin =
+        resolve_binary_path("agy").context("`agy` binary not found in PATH or ~/.local/bin")?;
+    let layout = CapsuleManager::layout_for(
+        Path::new(&profile.capsule_dir),
+        &profile.profile_id,
+        profile.harness,
+    );
+    let scope = SecretScope::load_from_home(home, false, true);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(async {
+        let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let printer = if !json {
+            Some(tokio::spawn(async move {
+                while let Some(url) = url_rx.recv().await {
+                    eprintln!("Open OAuth URL in browser: {url}");
+                }
+            }))
+        } else {
+            None
+        };
+        let res = run_headless_agy_login(
+            &agy_bin,
+            &layout,
+            &scope,
+            home,
+            Duration::from_secs(timeout_secs.max(1)),
+            if json { None } else { Some(url_tx) },
+        )
+        .await;
+        if let Some(p) = printer {
+            let _ = p.await;
+        }
+        res
+    })?;
+
+    if result.completed && layout.auth_present() {
+        store.update_profile_state(id, AccountState::Active, None, None, Utc::now().timestamp())?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "Login run for '{}': completed={} timed_out={} auth_present={}",
+            result.profile_id,
+            result.completed,
+            result.timed_out,
+            layout.auth_present()
+        );
+        if let Some(url) = &result.auth_url {
+            println!("OAuth URL: {url}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_new(home: &Path, args: ThreadNewArgs, json: bool) -> Result<ExitCode> {
+    let harness: HarnessKind = args.harness.parse()?;
+    let (_, store) = open_vault(home)?;
+    let mem = read_host_memory()?;
+    ensure_node_registered(&store, &args.node_id, &mem)?;
+
+    if let Some(pid) = &args.profile {
+        if store.get_profile(pid)?.is_none() {
+            bail!("profile '{pid}' not found");
+        }
+    }
+
+    let thread_id = format!("thr-{}", &Uuid::new_v4().to_string()[..12]);
+    let used_ports = store.allocated_ports()?;
+    let lease = WorktreeManager::create_worktree(
+        home,
+        &args.repo_path,
+        &thread_id,
+        &args.title,
+        &used_ports,
+    )?;
+
+    let now = Utc::now().timestamp();
+    let repo_root_str = lease.repo_root.to_string_lossy().into_owned();
+    let wt_str = lease.worktree_path.to_string_lossy().into_owned();
+    store.create_thread(NewThreadRecord {
+        thread_id: &thread_id,
+        title: &args.title,
+        repo_root: &repo_root_str,
+        worktree_path: &wt_str,
+        branch_name: &lease.branch_name,
+        base_commit_sha: &lease.base_commit_sha,
+        allocated_port: Some(lease.port_base),
+        owner_node_id: &args.node_id,
+        active_profile_id: args.profile.as_deref(),
+        harness,
+        inbox_state: InboxState::Idle,
+        mode_preference: ThreadMode::Chat,
+        pty_socket_path: None,
+        created_at: now,
+    })?;
+
+    let created = store
+        .get_thread(&thread_id)?
+        .context("thread disappeared immediately after insert")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "thread": created,
+                "env_file": lease.env_file_path,
+                "port_span": lease.port_span,
+            }))?
+        );
+    } else {
+        println!(
+            "Created thread '{}' on branch '{}' (port_base={}, worktree={})",
+            created.thread_id, created.branch_name, lease.port_base, created.worktree_path
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_list(home: &Path, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let threads = store.list_threads()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&threads)?);
+    } else if threads.is_empty() {
+        println!("(no threads registered under {})", home.display());
+    } else {
+        println!(
+            "{:<18} {:<10} {:<9} {:<14} {:<6} Branch",
+            "Thread", "Inbox", "Harness", "Profile", "Port"
+        );
+        println!("{}", "-".repeat(80));
+        for t in &threads {
+            let prof = t.active_profile_id.as_deref().unwrap_or("-");
+            let port = t
+                .allocated_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "{:<18} {:<10} {:<9} {:<14} {:<6} {}",
+                t.thread_id,
+                t.inbox_state.as_str(),
+                t.harness.as_str(),
+                prof,
+                port,
+                t.branch_name
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_diff(home: &Path, thread_id: &str, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(thread_id)?
+        .with_context(|| format!("thread '{thread_id}' not found"))?;
+    let (raw, parsed) = collect_worktree_diff(Path::new(&thread.worktree_path))?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "thread_id": thread.thread_id,
+                "branch": thread.branch_name,
+                "diff": parsed,
+            }))?
+        );
+    } else if raw.trim().is_empty() {
+        println!("(clean worktree: no diff against HEAD)");
+    } else {
+        print!("{raw}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_annotate(home: &Path, args: ThreadAnnotateArgs, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(&args.thread_id)?
+        .with_context(|| format!("thread '{}' not found", args.thread_id))?;
+
+    let ann = DiffAnnotationRecord {
+        annotation_id: format!("ann-{}", &Uuid::new_v4().to_string()[..12]),
+        thread_id: args.thread_id.clone(),
+        file_path: args.file.clone(),
+        hunk_header: args.hunk.clone(),
+        old_line: args.old_line,
+        new_line: args.new_line,
+        line_side: args.side.clone(),
+        comment: args.comment.clone(),
+        dispatched_turn_id: None,
+        status: "draft".to_string(),
+        created_at: Utc::now().timestamp(),
+    };
+    store.add_diff_annotation(&ann)?;
+
+    let payload = DiffAnnotationPayload {
+        file_path: ann.file_path.clone(),
+        hunk_header: ann.hunk_header.clone(),
+        old_line: ann.old_line,
+        new_line: ann.new_line,
+        comment: ann.comment.clone(),
+    };
+    let xml = format_diff_review_prompt(&thread.thread_id, &thread.branch_name, &[payload]);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "annotation": ann,
+                "preview_xml": xml,
+            }))?
+        );
+    } else {
+        println!("Added diff annotation '{}':\n{}", ann.annotation_id, xml);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_review_prompt(home: &Path, thread_id: &str, json: bool) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(thread_id)?
+        .with_context(|| format!("thread '{thread_id}' not found"))?;
+    let drafts = store.list_diff_annotations(thread_id, Some("draft"))?;
+    let payloads: Vec<DiffAnnotationPayload> = drafts
+        .iter()
+        .map(|d| DiffAnnotationPayload {
+            file_path: d.file_path.clone(),
+            hunk_header: d.hunk_header.clone(),
+            old_line: d.old_line,
+            new_line: d.new_line,
+            comment: d.comment.clone(),
+        })
+        .collect();
+    let xml = format_diff_review_prompt(&thread.thread_id, &thread.branch_name, &payloads);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "thread_id": thread.thread_id,
+                "draft_count": payloads.len(),
+                "prompt": xml,
+            }))?
+        );
+    } else {
+        println!("{xml}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_export_patch(
+    home: &Path,
+    thread_id: &str,
+    out_path: &Path,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(thread_id)?
+        .with_context(|| format!("thread '{thread_id}' not found"))?;
+    let annotations = store.list_diff_annotations(thread_id, None)?;
+    let snapshot_json = serde_json::to_string_pretty(&serde_json::json!({
+        "thread": thread,
+        "annotations": annotations,
+    }))?;
+
+    let meta = export_clean_patch_bundle(
+        Path::new(&thread.worktree_path),
+        &thread.thread_id,
+        &snapshot_json,
+        out_path,
+    )?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&meta)?);
+    } else {
+        println!(
+            "Exported migration bundle '{}' ({} bytes, sha256={})",
+            out_path.display(),
+            meta.bundle_bytes,
+            meta.patch_sha256
+        );
+        println!(
+            "  included: {} | blocked: {}",
+            meta.included_files.len(),
+            meta.blocked_files.len()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_stop(
+    home: &Path,
+    thread_id: &str,
+    prune_worktree: bool,
+    delete_branch: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(thread_id)?
+        .with_context(|| format!("thread '{thread_id}' not found"))?;
+    store.update_thread_state(
+        thread_id,
+        InboxState::Idle,
+        None,
+        None,
+        None,
+        Utc::now().timestamp(),
+    )?;
+
+    if prune_worktree {
+        WorktreeManager::prune_worktree(
+            Path::new(&thread.repo_root),
+            Path::new(&thread.worktree_path),
+            &thread.branch_name,
+            delete_branch,
+        )?;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "thread_id": thread_id,
+                "inbox_state": InboxState::Idle,
+                "worktree_pruned": prune_worktree,
+                "branch_deleted": prune_worktree && delete_branch,
+            }))?
+        );
+    } else {
+        println!("Stopped thread '{}' (pruned={})", thread_id, prune_worktree);
     }
     Ok(ExitCode::SUCCESS)
 }

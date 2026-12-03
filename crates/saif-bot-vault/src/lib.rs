@@ -8,7 +8,9 @@ pub mod quota;
 pub mod secrets;
 
 pub use capsule::{validate_profile_id, CapsuleError, CapsuleLayout, CapsuleManager};
-pub use db::{NewTurnRecord, VaultError, VaultStore};
+pub use db::{
+    DiffAnnotationRecord, NewThreadRecord, NewTurnRecord, ThreadRecord, VaultError, VaultStore,
+};
 pub use fallback::{CandidateProfile, FailureSignal, FallbackFsm, TransitionResult};
 pub use quota::{
     classify_quota_state, parse_agy_usage_json, AgyTokenUsage, AgyUsageReport, QuotaError,
