@@ -9,6 +9,12 @@ use saif_bot_core::{
 use saif_bot_git::{
     collect_worktree_diff, export_clean_patch_bundle, format_diff_review_prompt, WorktreeManager,
 };
+use saif_bot_mesh::{
+    build_node_candidates, discover_tailscale_topology, generate_cluster_secret,
+    local_tailscale_bind_addr, merge_discovered_nodes, parse_tailscale_status_json, serve_mesh,
+    DelegateScheduler, DelegateTaskRequest, MeshClient, MeshServerConfig, MeshState,
+    MoveThreadCoordinator, MoveThreadParams, NodeIdentityKey, DEFAULT_MAX_SKEW_SECS,
+};
 use saif_bot_runtime::harness_probe::resolve_binary_path;
 use saif_bot_runtime::{
     probe_local_binaries, read_host_memory, run_headless_agy_login, run_mcp_audit,
@@ -25,6 +31,7 @@ use saif_bot_web::{
     WebState,
 };
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -62,6 +69,8 @@ enum TopCommand {
     Profile(ProfileArgs),
     /// Manage isolated git worktrees, unified diffs, annotations, and clean patch bundles
     Thread(ThreadArgs),
+    /// Tailscale Mesh RPC discovery, signed ping, delegate_task, and mesh server
+    Mesh(MeshArgs),
     /// Run the HTTP/WebSocket control plane daemon serving the embedded WASM PWA
     Daemon(DaemonArgs),
     /// Launch the native `ratatui` SSH terminal UI
@@ -84,6 +93,80 @@ struct DaemonArgs {
     trust_tailscale_header: bool,
     #[arg(long)]
     allow_non_loopback: bool,
+    /// Optional bind address (`100.x.x.x:7420`) to run the Tailscale Mesh RPC listener in parallel
+    #[arg(long)]
+    mesh_bind: Option<String>,
+    /// Override cluster HMAC secret (`SAIF_BOT_MESH_SECRET`) for Mesh RPC
+    #[arg(long)]
+    mesh_secret: Option<String>,
+    /// Override local node ID for Mesh RPC registration
+    #[arg(long)]
+    node_id: Option<String>,
+    /// Allow loopback bind on `--mesh-bind` (intended only for integration testing)
+    #[arg(long)]
+    allow_loopback_mesh: bool,
+}
+
+#[derive(Debug, Args)]
+struct MeshArgs {
+    #[command(subcommand)]
+    command: MeshCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum MeshCommand {
+    /// Discover Tailscale tailnet peers via `tailscale status --json` and sync SQLite `nodes`
+    Status {
+        #[arg(long)]
+        from_json: Option<PathBuf>,
+    },
+    /// Generate cluster HMAC secret + Ed25519 node identity key into `~/.saif-bot/.env` (0600)
+    InitKeys {
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Send a signed Mesh ping to a peer (`100.x.x.x:7420`) and record its live RAM & session load
+    Ping {
+        target_addr: String,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Run the signed Tailscale Mesh RPC listener (`100.x.x.x:7420`)
+    Serve {
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        allow_loopback: bool,
+        #[arg(long, default_value_t = 4)]
+        max_sessions: u32,
+        #[arg(long = "repo-root")]
+        warm_repos: Vec<PathBuf>,
+    },
+    /// Delegate a coding subtask to the highest-headroom mesh peer (or `--target auto`)
+    Delegate {
+        #[arg(long, default_value = "auto")]
+        target: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "agy")]
+        harness: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -216,6 +299,8 @@ enum ThreadCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Atomically move a thread and clean git patch bundle (`< 50 MiB`) to another Tailscale node
+    Move(ThreadMoveArgs),
     /// Mark a thread Idle and optionally prune its worktree/branch
     Stop {
         thread_id: String,
@@ -224,6 +309,21 @@ enum ThreadCommand {
         #[arg(long)]
         delete_branch: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct ThreadMoveArgs {
+    thread_id: String,
+    #[arg(long)]
+    to_node: String,
+    #[arg(long)]
+    remote_repo: PathBuf,
+    #[arg(long)]
+    target_addr: Option<String>,
+    #[arg(long)]
+    node_id: Option<String>,
+    #[arg(long)]
+    secret: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -375,11 +475,51 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             ThreadCommand::ExportPatch { thread_id, out } => {
                 cmd_thread_export_patch(&home, &thread_id, &out, json)
             }
+            ThreadCommand::Move(args) => cmd_thread_move(&home, &cfg, args, json),
             ThreadCommand::Stop {
                 thread_id,
                 prune_worktree,
                 delete_branch,
             } => cmd_thread_stop(&home, &thread_id, prune_worktree, delete_branch, json),
+        },
+        TopCommand::Mesh(m) => match m.command {
+            MeshCommand::Status { from_json } => cmd_mesh_status(&home, &cfg, from_json, json),
+            MeshCommand::InitKeys { rotate } => cmd_mesh_init_keys(&home, rotate, json),
+            MeshCommand::Ping {
+                target_addr,
+                node_id,
+                secret,
+            } => cmd_mesh_ping(&home, &target_addr, node_id, secret, json),
+            MeshCommand::Serve {
+                bind,
+                node_id,
+                secret,
+                allow_loopback,
+                max_sessions,
+                warm_repos,
+            } => cmd_mesh_serve(
+                &home,
+                &cfg,
+                bind,
+                node_id,
+                secret,
+                allow_loopback,
+                max_sessions,
+                warm_repos,
+            ),
+            MeshCommand::Delegate {
+                target,
+                repo,
+                title,
+                harness,
+                prompt,
+                profile,
+                node_id,
+                secret,
+            } => cmd_mesh_delegate(
+                &home, &cfg, &target, &repo, &title, &harness, &prompt, profile, node_id, secret,
+                json,
+            ),
         },
         TopCommand::Daemon(args) => cmd_daemon(&home, &cfg, args),
         TopCommand::Tui(args) => cmd_tui(&home, args),
@@ -411,6 +551,37 @@ fn open_vault(home: &Path) -> Result<(PathBuf, VaultStore)> {
     let db_path = home.join("state.db");
     let store = VaultStore::open(&db_path)?;
     Ok((db_path, store))
+}
+
+fn detect_local_hostname(fallback: &str) -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn load_mesh_credentials(
+    home: &Path,
+    secret_override: Option<String>,
+) -> Result<(String, Option<NodeIdentityKey>)> {
+    let scope = SecretScope::load_from_home(home, false, true);
+    let cluster_secret = match secret_override.or_else(|| scope.get_secret("SAIF_BOT_MESH_SECRET"))
+    {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => bail!(
+            "SAIF_BOT_MESH_SECRET not found (run `saif-bot mesh init-keys` or pass `--secret`)"
+        ),
+    };
+    let node_key = scope
+        .get_secret("SAIF_BOT_MESH_NODE_KEY")
+        .and_then(|raw| NodeIdentityKey::from_pkcs8_b64(&raw).ok());
+    Ok((cluster_secret, node_key))
 }
 
 fn ensure_node_registered(
@@ -1421,6 +1592,29 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
         }
     };
 
+    let mesh_spec = match args.mesh_bind.clone() {
+        Some(mesh_bind) => {
+            let cluster_secret = args
+                .mesh_secret
+                .clone()
+                .or_else(|| scope.get_secret("SAIF_BOT_MESH_SECRET"))
+                .context(
+                    "`--mesh-bind` requires `--mesh-secret` or SAIF_BOT_MESH_SECRET in ~/.saif-bot/.env",
+                )?;
+            let mesh_node_id = args
+                .node_id
+                .clone()
+                .unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
+            Some((
+                mesh_bind,
+                cluster_secret,
+                mesh_node_id,
+                args.allow_loopback_mesh,
+            ))
+        }
+        None => None,
+    };
+
     let vapid_keys = match (
         scope.get_secret("SAIF_BOT_VAPID_PUBLIC"),
         scope.get_secret("SAIF_BOT_VAPID_PRIVATE"),
@@ -1474,8 +1668,35 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
         .enable_all()
         .build()?;
 
+    let cfg_for_mesh = cfg.clone();
+    let home_for_mesh = home.to_path_buf();
+    let store_for_mesh = Arc::clone(&store_arc);
     rt.block_on(async move {
         let cancel = CancellationToken::new();
+        let mesh_handle =
+            if let Some((mesh_bind, cluster_secret, mesh_node_id, allow_loopback_mesh)) = mesh_spec
+            {
+                let mesh_cfg = MeshServerConfig {
+                    node_id: mesh_node_id.clone(),
+                    hostname: detect_local_hostname(&mesh_node_id),
+                    bind_addr: mesh_bind.clone(),
+                    cluster_secret,
+                    allow_loopback_for_tests: allow_loopback_mesh,
+                    max_sessions: 4,
+                    max_skew_secs: DEFAULT_MAX_SKEW_SECS,
+                    ..Default::default()
+                };
+                let mesh_state =
+                    MeshState::new(home_for_mesh, cfg_for_mesh, mesh_cfg, store_for_mesh);
+                let mesh_cancel = cancel.clone();
+                eprintln!("saif-bot mesh listener binding on {mesh_bind}");
+                Some(tokio::spawn(async move {
+                    serve_mesh(mesh_state, mesh_cancel).await
+                }))
+            } else {
+                None
+            };
+
         let tg_handle = telegram
             .and_then(|tg_cfg| TelegramApprovalAdapter::new(tg_cfg).ok())
             .map(|adapter| {
@@ -1498,9 +1719,389 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
         if let Some(h) = tg_handle {
             h.abort();
         }
+        if let Some(mh) = mesh_handle {
+            let _ = mh.await;
+        }
         res
     })?;
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mesh_status(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    from_json: Option<PathBuf>,
+    json: bool,
+) -> Result<ExitCode> {
+    let topology = match from_json {
+        Some(path) => {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("failed reading Tailscale JSON {}", path.display()))?;
+            parse_tailscale_status_json(&raw)?
+        }
+        None => discover_tailscale_topology()?,
+    };
+    let (_, store) = open_vault(home)?;
+    let mem = read_host_memory().ok();
+    let max_sessions = mem
+        .as_ref()
+        .map(|m| ((m.total_mb().saturating_sub(1536)) / 600).clamp(1, 16) as u32)
+        .unwrap_or(4);
+    let now = Utc::now().timestamp();
+    let active = store
+        .list_threads()?
+        .into_iter()
+        .filter(|t| t.migrated_to_node.is_none() && t.inbox_state != InboxState::Idle)
+        .count();
+    let nodes = merge_discovered_nodes(
+        &store,
+        &topology,
+        mem.as_ref(),
+        u32::try_from(active).unwrap_or(0),
+        max_sessions,
+        now,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "magic_dns_suffix": topology.magic_dns_suffix,
+                "self_node_id": topology.self_node.node_id,
+                "mesh_bind_port": cfg.mesh_bind_port,
+                "nodes": nodes,
+            }))?
+        );
+    } else {
+        println!(
+            "Tailscale Mesh (suffix={}, self={}, default_port={})",
+            topology.magic_dns_suffix, topology.self_node.node_id, cfg.mesh_bind_port
+        );
+        println!(
+            "{:<20} {:<16} {:<8} {:<8} {:<14} {:<8} MagicDNS",
+            "Node", "TailscaleIP", "OS", "Status", "RAM(Avail/Tot)", "Sess"
+        );
+        println!("{}", "-".repeat(94));
+        for n in &nodes {
+            let ram = if n.total_ram_mb > 0 {
+                format!("{}/{}M", n.avail_ram_mb, n.total_ram_mb)
+            } else {
+                "-".to_string()
+            };
+            println!(
+                "{:<20} {:<16} {:<8} {:<8} {:<14} {}/{:<6} {}",
+                n.node_id,
+                n.tailscale_ip,
+                n.os,
+                n.status.as_str(),
+                ram,
+                n.active_sessions,
+                n.max_sessions,
+                n.magic_dns
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mesh_init_keys(home: &Path, rotate: bool, json: bool) -> Result<ExitCode> {
+    let scope = SecretScope::load_from_home(home, false, true);
+    let existing_secret = scope.get_secret("SAIF_BOT_MESH_SECRET");
+    let existing_key = scope.get_secret("SAIF_BOT_MESH_NODE_KEY");
+
+    if rotate || existing_secret.is_none() {
+        let secret = generate_cluster_secret()?;
+        SecretScope::write_secret_to_env(home, "SAIF_BOT_MESH_SECRET", &secret)?;
+    }
+
+    let pubkey_b64 = if !rotate {
+        if let Some(raw) = existing_key {
+            NodeIdentityKey::from_pkcs8_b64(&raw)?.public_key_b64()
+        } else {
+            let (kp, pkcs8_b64) = NodeIdentityKey::generate()?;
+            SecretScope::write_secret_to_env(home, "SAIF_BOT_MESH_NODE_KEY", &pkcs8_b64)?;
+            kp.public_key_b64()
+        }
+    } else {
+        let (kp, pkcs8_b64) = NodeIdentityKey::generate()?;
+        SecretScope::write_secret_to_env(home, "SAIF_BOT_MESH_NODE_KEY", &pkcs8_b64)?;
+        kp.public_key_b64()
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "cluster_secret_configured": true,
+                "node_public_key": pubkey_b64,
+                "env_file": home.join(".env"),
+            }))?
+        );
+    } else {
+        println!(
+            "Mesh HMAC + Ed25519 keys ready in {} (0600)\nNode Ed25519 pubkey: {}",
+            home.join(".env").display(),
+            pubkey_b64
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mesh_ping(
+    home: &Path,
+    target_addr: &str,
+    node_id: Option<String>,
+    secret: Option<String>,
+    json: bool,
+) -> Result<ExitCode> {
+    let (cluster_secret, node_key) = load_mesh_credentials(home, secret)?;
+    let self_id = node_id.unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
+    let client = MeshClient::new(self_id, cluster_secret, node_key)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pong = rt.block_on(client.ping(target_addr))?;
+
+    let (_, store) = open_vault(home)?;
+    let existing = store.get_node(&pong.node_id)?;
+    let peer_ip = target_addr
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    store.upsert_node(&NodeSnapshot {
+        node_id: pong.node_id.clone(),
+        hostname: pong.hostname.clone(),
+        magic_dns: existing
+            .as_ref()
+            .map(|n| n.magic_dns.clone())
+            .unwrap_or_else(|| pong.hostname.clone()),
+        tailscale_ip: existing
+            .as_ref()
+            .map(|n| n.tailscale_ip.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(peer_ip),
+        os: pong.os.clone(),
+        total_ram_mb: pong.memory.total_mb(),
+        avail_ram_mb: pong.memory.available_mb(),
+        active_sessions: pong.active_sessions,
+        max_sessions: pong.max_sessions,
+        status: NodeStatus::Online,
+        last_heartbeat_at: Utc::now().timestamp(),
+    })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&pong)?);
+    } else {
+        println!(
+            "Pong from '{}' ({}): RAM {}/{} MiB free, sessions {}/{}, profiles={}",
+            pong.node_id,
+            pong.os,
+            pong.memory.available_mb(),
+            pong.memory.total_mb(),
+            pong.active_sessions,
+            pong.max_sessions,
+            pong.online_profiles
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_mesh_serve(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    bind: Option<String>,
+    node_id: Option<String>,
+    secret: Option<String>,
+    allow_loopback: bool,
+    max_sessions: u32,
+    warm_repos: Vec<PathBuf>,
+) -> Result<ExitCode> {
+    let (cluster_secret, _) = load_mesh_credentials(home, secret)?;
+    let (_, store) = open_vault(home)?;
+    let (resolved_bind, resolved_id, resolved_host) = match bind {
+        Some(b) => {
+            let id = node_id.unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
+            let host = detect_local_hostname(&id);
+            (b, id, host)
+        }
+        None => {
+            let topo = discover_tailscale_topology()?;
+            let sock = local_tailscale_bind_addr(&topo, cfg.mesh_bind_port)?;
+            let id = node_id.unwrap_or_else(|| topo.self_node.node_id.clone());
+            (sock.to_string(), id, topo.self_node.hostname)
+        }
+    };
+
+    let mesh_cfg = MeshServerConfig {
+        node_id: resolved_id,
+        hostname: resolved_host,
+        bind_addr: resolved_bind.clone(),
+        cluster_secret,
+        allow_loopback_for_tests: allow_loopback,
+        max_sessions: max_sessions.max(1),
+        max_skew_secs: DEFAULT_MAX_SKEW_SECS,
+        warm_repos,
+        ..Default::default()
+    };
+    let state = MeshState::new(
+        home.to_path_buf(),
+        cfg.clone(),
+        mesh_cfg,
+        Arc::new(Mutex::new(store)),
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let cancel = CancellationToken::new();
+        let sig_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            sig_cancel.cancel();
+        });
+        eprintln!("saif-bot mesh serving signed RPC on {resolved_bind}");
+        serve_mesh(state, cancel).await
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_mesh_delegate(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    target: &str,
+    repo: &Path,
+    title: &str,
+    harness_raw: &str,
+    prompt: &str,
+    profile: Option<String>,
+    node_id: Option<String>,
+    secret: Option<String>,
+    json: bool,
+) -> Result<ExitCode> {
+    let harness: HarnessKind = harness_raw.parse()?;
+    let (cluster_secret, node_key) = load_mesh_credentials(home, secret)?;
+    let self_id = node_id.unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
+    let (_, store) = open_vault(home)?;
+
+    let target_addr = if target.eq_ignore_ascii_case("auto") {
+        let nodes = store.list_nodes()?;
+        let profiles = store.list_profiles()?;
+        let candidates = build_node_candidates(
+            &nodes,
+            &profiles,
+            harness,
+            Some(&self_id),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        let picked =
+            DelegateScheduler::pick_best(&candidates, harness, 20, &cfg.guard, cfg.mesh_bind_port, None)
+                .context(
+                    "no eligible mesh node found (run `saif-bot mesh status` & `mesh ping <addr>` first, or pass `--target <host:port>`)",
+                )?;
+        picked.mesh_addr
+    } else {
+        target.to_string()
+    };
+
+    let client = MeshClient::new(self_id, cluster_secret, node_key)?;
+    let req = DelegateTaskRequest {
+        parent_thread_id: None,
+        title: title.to_string(),
+        repo_root: repo.to_string_lossy().into_owned(),
+        harness,
+        profile_id: profile,
+        prompt: prompt.to_string(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let resp = rt.block_on(client.delegate_task(&target_addr, &req))?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!(
+            "Delegated thread '{}' to node '{}' (branch={}, port={}, worktree={})",
+            resp.thread_id, resp.node_id, resp.branch_name, resp.allocated_port, resp.worktree_path
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_move(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    args: ThreadMoveArgs,
+    json: bool,
+) -> Result<ExitCode> {
+    let (cluster_secret, node_key) = load_mesh_credentials(home, args.secret)?;
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(&args.thread_id)?
+        .with_context(|| format!("thread '{}' not found", args.thread_id))?;
+
+    let target_addr = match args.target_addr {
+        Some(a) => a,
+        None => {
+            let node = store
+                .get_node(&args.to_node)?
+                .with_context(|| format!("target node '{}' not found in SQLite nodes (run `saif-bot mesh status` or pass `--target-addr`)", args.to_node))?;
+            if node.tailscale_ip.trim().is_empty() {
+                bail!(
+                    "target node '{}' has no tailscale_ip recorded; pass `--target-addr`",
+                    args.to_node
+                );
+            }
+            if node.tailscale_ip.contains(':') && !node.tailscale_ip.starts_with('[') {
+                format!("[{}]:{}", node.tailscale_ip, cfg.mesh_bind_port)
+            } else {
+                format!("{}:{}", node.tailscale_ip, cfg.mesh_bind_port)
+            }
+        }
+    };
+
+    let self_id = args.node_id.unwrap_or_else(|| thread.owner_node_id.clone());
+    let client = MeshClient::new(self_id, cluster_secret, node_key)?;
+    let store_arc = Arc::new(Mutex::new(store));
+    let remote_repo = args.remote_repo.to_string_lossy().into_owned();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = rt.block_on(MoveThreadCoordinator::move_thread(
+        &store_arc,
+        &client,
+        MoveThreadParams {
+            saif_bot_home: home,
+            thread_id: &args.thread_id,
+            target_node_id: &args.to_node,
+            target_addr: &target_addr,
+            remote_repo_path: &remote_repo,
+        },
+    ))?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!(
+            "Moved thread '{}' -> '{}' (remote_thread={}, branch={}, port={}, blocked_secret_files={})",
+            outcome.source_thread_id,
+            outcome.to_node_id,
+            outcome.remote_thread_id,
+            outcome.remote_branch_name,
+            outcome.remote_allocated_port,
+            outcome.bundle_meta.blocked_files.len()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

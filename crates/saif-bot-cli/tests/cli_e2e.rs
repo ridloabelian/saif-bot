@@ -461,3 +461,87 @@ fn push_generate_vapid_and_cli_approve_deny_e2e() {
         .output()
         .unwrap();
 }
+
+#[test]
+fn mesh_init_keys_and_status_from_json_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("saif-bot-home");
+
+    let keys_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "mesh",
+            "init-keys",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        keys_out.status.success(),
+        "mesh init-keys failed: {}",
+        String::from_utf8_lossy(&keys_out.stderr)
+    );
+    let kv: Value = serde_json::from_slice(&keys_out.stdout).unwrap();
+    assert_eq!(kv["cluster_secret_configured"], true);
+    assert!(!kv["node_public_key"].as_str().unwrap().is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(home.join(".env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let fixture_path = tmp.path().join("tailscale.json");
+    fs::write(
+        &fixture_path,
+        r#"{
+            "MagicDNSSuffix": "tail55b8e3.ts.net",
+            "Self": {
+                "ID": "nself",
+                "HostName": "saif-group",
+                "DNSName": "saif-group.tail55b8e3.ts.net.",
+                "TailscaleIPs": ["100.85.55.67"],
+                "OS": "linux",
+                "Online": true
+            },
+            "Peer": {
+                "p1": {
+                    "ID": "pgmktec",
+                    "HostName": "gmktec",
+                    "DNSName": "gmktec.tail55b8e3.ts.net.",
+                    "TailscaleIPs": ["100.101.211.85"],
+                    "OS": "linux",
+                    "Online": true
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let status_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "mesh",
+            "status",
+            "--from-json",
+            fixture_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "mesh status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let sv: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(sv["self_node_id"], "saif-group");
+    assert_eq!(sv["nodes"].as_array().unwrap().len(), 2);
+}

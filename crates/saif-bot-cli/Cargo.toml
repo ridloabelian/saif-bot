@@ -14,6 +14,7 @@ saif-bot-core = { path = "../saif-bot-core" }
 saif-bot-vault = { path = "../saif-bot-vault" }
 saif-bot-git = { path = "../saif-bot-git" }
 saif-bot-runtime = { path = "../saif-bot-runtime" }
+saif-bot-mesh = { path = "../saif-bot-mesh" }
 saif-bot-web = { path = "../saif-bot-web" }
 saif-bot-tui = { path = "../saif-bot-tui" }
 anyhow.workspace = true

@@ -87,10 +87,36 @@ impl WorktreeManager {
         slug: &str,
         used_ports: &[u16],
     ) -> Result<WorktreeLease, GitError> {
+        Self::create_worktree_at_ref(
+            saif_bot_home,
+            repo_root,
+            thread_id,
+            slug,
+            "HEAD",
+            used_ports,
+        )
+    }
+
+    pub fn create_worktree_at_ref(
+        saif_bot_home: &Path,
+        repo_root: &Path,
+        thread_id: &str,
+        slug: &str,
+        git_ref: &str,
+        used_ports: &[u16],
+    ) -> Result<WorktreeLease, GitError> {
+        let trimmed_ref = git_ref.trim();
+        if trimmed_ref.is_empty() || trimmed_ref.starts_with('-') {
+            return Err(GitError::CommandFailed {
+                cmd: "git rev-parse".to_string(),
+                stderr: format!("invalid git ref '{git_ref}'"),
+            });
+        }
         let toplevel_raw = run_git(repo_root, &["rev-parse", "--show-toplevel"])
             .map_err(|_| GitError::NotGitRepo(repo_root.to_path_buf()))?;
         let canonical_root = PathBuf::from(toplevel_raw.trim());
-        let base_commit_sha = run_git(&canonical_root, &["rev-parse", "HEAD"])?
+        let commit_spec = format!("{trimmed_ref}^{{commit}}");
+        let base_commit_sha = run_git(&canonical_root, &["rev-parse", &commit_spec])?
             .trim()
             .to_string();
 
@@ -111,7 +137,14 @@ impl WorktreeManager {
         let wt_str = worktree_path.to_string_lossy().into_owned();
         run_git(
             &canonical_root,
-            &["worktree", "add", "-b", &branch_name, &wt_str, "HEAD"],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch_name,
+                &wt_str,
+                &base_commit_sha,
+            ],
         )?;
 
         let allocator = PortAllocator::default();
@@ -167,6 +200,28 @@ impl WorktreeManager {
 
 pub fn git_status_short(worktree_path: &Path) -> Result<String, GitError> {
     run_git(worktree_path, &["status", "--short"])
+}
+
+/// Verify `commit_sha` exists in `repo_root`, fetching `origin` once if configured and initially absent.
+pub fn ensure_commit_available(repo_root: &Path, commit_sha: &str) -> Result<bool, GitError> {
+    let trimmed = commit_sha.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Ok(false);
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    if run_git(repo_root, &["cat-file", "-e", &spec]).is_ok() {
+        return Ok(true);
+    }
+    if run_git(repo_root, &["remote", "get-url", "origin"]).is_ok() {
+        let _ = run_git(repo_root, &["fetch", "--quiet", "origin"]);
+        if run_git(repo_root, &["cat-file", "-e", &spec]).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {

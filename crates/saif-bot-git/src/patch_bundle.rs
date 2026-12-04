@@ -27,6 +27,12 @@ pub struct PatchBundleMeta {
     pub bundle_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPatchBundle {
+    pub meta: PatchBundleMeta,
+    pub thread_snapshot_json: String,
+}
+
 /// Export uncommitted modifications and safe untracked files into a `< 50 MiB` `.tar.gz` bundle,
 /// excluding `.env*`, keys, credentials, and build caches while failing closed on embedded secrets.
 pub fn export_clean_patch_bundle(
@@ -184,6 +190,21 @@ pub fn verify_and_apply_patch_bundle(
     bundle_tar_gz: &Path,
     expected_sha256: &str,
 ) -> Result<PatchBundleMeta, GitError> {
+    let applied = verify_and_apply_patch_bundle_with_snapshot(
+        target_worktree,
+        bundle_tar_gz,
+        expected_sha256,
+    )?;
+    Ok(applied.meta)
+}
+
+/// Same as `verify_and_apply_patch_bundle`, also returning the redacted `thread_snapshot.json`
+/// extracted from the bundle for SQLite hydration on the destination node.
+pub fn verify_and_apply_patch_bundle_with_snapshot(
+    target_worktree: &Path,
+    bundle_tar_gz: &Path,
+    expected_sha256: &str,
+) -> Result<AppliedPatchBundle, GitError> {
     let archive_bytes = fs::read(bundle_tar_gz).map_err(|source| GitError::Io {
         path: bundle_tar_gz.to_path_buf(),
         source,
@@ -207,6 +228,7 @@ pub fn verify_and_apply_patch_bundle(
     let mut archive = Archive::new(decoder);
 
     let mut meta: Option<PatchBundleMeta> = None;
+    let mut snapshot_json: Option<String> = None;
     let mut patch_bytes: Vec<u8> = Vec::new();
     let mut untracked_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
@@ -245,7 +267,10 @@ pub fn verify_and_apply_patch_bundle(
         if rel_str == "meta.json" {
             meta = Some(serde_json::from_slice(&buf)?);
         } else if rel_str == "thread_snapshot.json" {
-            continue;
+            let text = String::from_utf8(buf).map_err(|_| {
+                GitError::ForbiddenBundleEntry("thread_snapshot.json is not valid UTF-8".into())
+            })?;
+            snapshot_json = Some(redact_sensitive_text(&text));
         } else if rel_str == "uncommitted.patch" {
             if let Ok(text) = std::str::from_utf8(&buf) {
                 if redact_sensitive_text(text) != text {
@@ -275,6 +300,9 @@ pub fn verify_and_apply_patch_bundle(
     let mut parsed_meta = meta.ok_or_else(|| {
         GitError::ForbiddenBundleEntry("missing meta.json in migration bundle".into())
     })?;
+    let thread_snapshot_json = snapshot_json.ok_or_else(|| {
+        GitError::ForbiddenBundleEntry("missing thread_snapshot.json in migration bundle".into())
+    })?;
     parsed_meta.patch_sha256 = actual_sha;
     parsed_meta.bundle_bytes = archive_bytes.len();
 
@@ -289,7 +317,18 @@ pub fn verify_and_apply_patch_bundle(
     }
 
     if !patch_bytes.is_empty() {
-        let patch_tmp = target_worktree.join(".git").join("saif_migration.patch");
+        // Write temp patch outside target_worktree because in a `git worktree` `.git` is a file.
+        let patch_dir = bundle_tar_gz
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let abs_patch_dir = fs::canonicalize(&patch_dir).unwrap_or(patch_dir);
+        let stem = bundle_tar_gz
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bundle");
+        let patch_tmp = abs_patch_dir.join(format!(".saif_migration_{stem}.patch"));
         fs::write(&patch_tmp, &patch_bytes).map_err(|source| GitError::Io {
             path: patch_tmp.clone(),
             source,
@@ -314,7 +353,10 @@ pub fn verify_and_apply_patch_bundle(
         fs::write(&dest, bytes).map_err(|source| GitError::Io { path: dest, source })?;
     }
 
-    Ok(parsed_meta)
+    Ok(AppliedPatchBundle {
+        meta: parsed_meta,
+        thread_snapshot_json,
+    })
 }
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
@@ -447,5 +489,67 @@ mod tests {
         let bundle_path = tmp.path().join("bad.tar.gz");
         let err = export_clean_patch_bundle(&src_repo, "thr-bad", "{}", &bundle_path).unwrap_err();
         assert!(matches!(err, GitError::SecretDetectedInPatch { .. }));
+    }
+
+    #[test]
+    fn applies_patch_bundle_cleanly_onto_git_worktree_and_returns_snapshot() {
+        use crate::worktree::WorktreeManager;
+
+        let tmp = TempDir::new().unwrap();
+        let src_repo = tmp.path().join("src_repo");
+        let dst_repo = tmp.path().join("dst_repo");
+        fs::create_dir_all(&src_repo).unwrap();
+        init_temp_git_repo(&src_repo);
+
+        let clone = Command::new("git")
+            .args([
+                "clone",
+                src_repo.to_str().unwrap(),
+                dst_repo.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone.status.success());
+
+        let home_a = tmp.path().join("home-a");
+        let home_b = tmp.path().join("home-b");
+        let wt_a = WorktreeManager::create_worktree(&home_a, &src_repo, "thr-wt-a", "move-a", &[])
+            .unwrap();
+        fs::write(wt_a.worktree_path.join("README.md"), "# from worktree\n").unwrap();
+
+        let bundle_path = tmp.path().join("wt_migration.tar.gz");
+        let meta = export_clean_patch_bundle(
+            &wt_a.worktree_path,
+            "thr-wt-a",
+            "{\"thread_id\":\"thr-wt-a\",\"token\":\"sk-ant-secret1234567890\"}",
+            &bundle_path,
+        )
+        .unwrap();
+
+        let wt_b = WorktreeManager::create_worktree_at_ref(
+            &home_b,
+            &dst_repo,
+            "thr-wt-b",
+            "move-b",
+            &meta.base_commit_sha,
+            &[],
+        )
+        .unwrap();
+        assert!(wt_b.worktree_path.join(".git").is_file());
+
+        let applied = verify_and_apply_patch_bundle_with_snapshot(
+            &wt_b.worktree_path,
+            &bundle_path,
+            &meta.patch_sha256,
+        )
+        .unwrap();
+        assert_eq!(applied.meta.thread_id, "thr-wt-a");
+        assert!(!applied
+            .thread_snapshot_json
+            .contains("sk-ant-secret1234567890"));
+        assert_eq!(
+            fs::read_to_string(wt_b.worktree_path.join("README.md")).unwrap(),
+            "# from worktree\n"
+        );
     }
 }

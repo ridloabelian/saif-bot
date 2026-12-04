@@ -13,25 +13,26 @@
 
 ---
 
-## Current Status: Wave 3 (Embedded WASM PWA, Web Push VAPID, Telegram Approvals & `ratatui` TUI)
+## Current Status: Wave 4 (Tailscale Mesh RPC, `delegate_task`, & Atomic `Move Thread` — 10/10 Crates)
 
 | Crate | Scope | Status |
 |---|---|---|
-| `saif-bot-core` | WASM-compatible domain models, RPC contracts, config, VT100 `TerminalScreenBuffer`, secret & patch redaction | Wave 1–3 |
-| `saif-bot-vault` | Bundled SQLite WAL + FTS5 (`trigram`), thread, diff-annotation, approval & Web Push persistence, fail-closed `SecretScope`, `LoginProfile` capsules, `agy usage --json` parser, Fallback FSM | Wave 1–3 |
-| `saif-bot-git` | Isolated `git worktree` + `PortAllocator`, unified diff parser, `<diff_review>` annotation prompts, guarded commit/push, `< 50 MiB` secret-free migration patch bundles | Wave 2–3 |
-| `saif-bot-runtime` | `SaifGuard` RAM/MCP auditor, `AcpStdioAdapter` (`agy`/`saif-acp`), `ClaudeStreamAdapter`, `CodexExecAdapter`, `BROWSER=true` login guard, persistent `portable-pty` Unix socket mux, `InboxDetector`, `FallbackExecutor` | Wave 1–3 |
-| `saif-bot-pwa` | Pure-Rust `wasm32-unknown-unknown` mobile-first PWA state engine + linear-memory FFI (`saif_bot_pwa.wasm`) | Wave 3 |
-| `saif-bot-web` | `axum 0.8` REST/WS server embedding `saif_bot_pwa.wasm`, `ApprovalBroker`, RFC 8291/8292 `ring` VAPID Web Push, Telegram inline approval cards | Wave 3 |
-| `saif-bot-tui` | Native `ratatui 0.30` + `crossterm` SSH TUI (`Inbox`, `Chat/PTY` toggle, `Diff`, `Approvals`, 1-tap hot-swap) | Wave 3 |
-| `saif-bot-cli` | Unified `saif-bot` binary (`doctor`, `guard`, `profile`, `thread`, `daemon`, `tui`, `approve`, `deny`, `push`) | Wave 1–3 |
-| `saif-bot-conformance` | 5 golden `.jsonl` replay suites + Wave 2–3 live PTY/fallback/ACP/worktree/Web/VAPID/Telegram/TUI E2E tests | Wave 1–3 |
+| `saif-bot-core` | WASM-compatible domain models, RPC contracts, config, VT100 `TerminalScreenBuffer`, secret & patch redaction | Wave 1–4 |
+| `saif-bot-vault` | Bundled SQLite WAL + FTS5 (`trigram`), thread/turn/migration ledger, diff annotations, approvals, Web Push, fail-closed `SecretScope`, `LoginProfile` capsules, `agy usage --json`, Fallback FSM | Wave 1–4 |
+| `saif-bot-git` | Isolated `git worktree` + `PortAllocator`, unified diff parser, `<diff_review>` annotations, guarded commit/push, `< 50 MiB` secret-free migration patch bundles | Wave 2–4 |
+| `saif-bot-runtime` | `SaifGuard` RAM/MCP auditor, `AcpStdioAdapter` (`agy`/`saif-acp`), `ClaudeStreamAdapter`, `CodexExecAdapter`, `BROWSER=true` login guard, persistent `portable-pty` Unix socket mux, `InboxDetector`, `FallbackExecutor` | Wave 1–4 |
+| `saif-bot-mesh` | Tailscale `status --json` discovery, `tailscale0` bind guards, HMAC-SHA256 + Ed25519 anti-replay RPC (`100.x.x.x:7420`), `DelegateScheduler`, atomic `< 50 MiB` `MoveThreadCoordinator` | Wave 4 |
+| `saif-bot-pwa` | Pure-Rust `wasm32-unknown-unknown` mobile-first PWA state engine + linear-memory FFI (`saif_bot_pwa.wasm`) | Wave 3–4 |
+| `saif-bot-web` | `axum 0.8` REST/WS server embedding `saif_bot_pwa.wasm`, `ApprovalBroker` (including `move_thread` gate), RFC 8291/8292 `ring` VAPID Web Push, Telegram inline approval cards | Wave 3–4 |
+| `saif-bot-tui` | Native `ratatui 0.30` + `crossterm` SSH TUI (`Inbox`, `Chat/PTY` toggle, `Diff`, `Approvals`, 1-tap hot-swap) | Wave 3–4 |
+| `saif-bot-cli` | Unified `saif-bot` binary (`doctor`, `guard`, `profile`, `thread`, `mesh`, `daemon`, `tui`, `approve`, `deny`, `push`) | Wave 1–4 |
+| `saif-bot-conformance` | 5 golden `.jsonl` replay suites + Wave 2–4 live PTY/fallback/ACP/worktree/Web/VAPID/Telegram/TUI & 3-node Mesh E2E tests | Wave 1–4 |
 
-Waves 4–5 add Tailscale Mesh RPC (`delegate_task` & atomic `Move Thread`), `systemd`/`launchd` service units, and final release hardening.
+Wave 5 adds `systemd`/`launchd` service units, CI release workflows, and final production installation hardening.
 
 ---
 
-## Quickstart (Wave 1–3)
+## Quickstart (Wave 1–4)
 
 ```bash
 # Build release binary (with embedded wasm32 PWA)
@@ -48,6 +49,13 @@ saif-bot guard mcp-audit
 saif-bot profile add agy-01 --harness agy --label "Primary Pro"
 saif-bot profile login agy-01   # BROWSER=true headless OAuth capture
 saif-bot profile list
+
+# Tailscale Mesh discovery, cluster keys, signed RPC, & Move Thread
+saif-bot mesh status
+saif-bot mesh init-keys
+saif-bot mesh serve --node-id saif-group
+saif-bot mesh delegate --target auto --repo /path/to/repo --title "Remote subtask" --harness saif-acp --prompt "..."
+saif-bot thread move <thread-id> --to-node gmktec --remote-repo /path/to/repo
 
 # Generate VAPID keys, launch control plane daemon, or attach SSH TUI
 saif-bot push generate-vapid --subject mailto:admin@ridlo.id

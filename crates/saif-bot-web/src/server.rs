@@ -140,6 +140,11 @@ struct PushSubscribePayload {
     device_label: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MoveRequestPayload {
+    target_node_id: String,
+}
+
 /// Build the Axum router serving PWA assets, REST APIs, `/ws`, Web Push, and Telegram webhooks.
 pub fn build_router(state: WebState) -> Router {
     Router::new()
@@ -157,7 +162,9 @@ pub fn build_router(state: WebState) -> Router {
             get(api_list_annotations).post(api_add_annotation),
         )
         .route("/api/threads/{id}/swap", post(api_swap_profile))
+        .route("/api/threads/{id}/move", post(api_request_thread_move))
         .route("/api/profiles", get(api_profiles))
+        .route("/api/mesh/nodes", get(api_mesh_nodes))
         .route("/api/approvals", get(api_list_approvals))
         .route("/api/approvals/{id}/resolve", post(api_resolve_approval))
         .route("/api/push/vapid-key", get(api_vapid_key))
@@ -359,6 +366,86 @@ async fn api_profiles(
         )
             .into_response(),
     }
+}
+
+async fn api_mesh_nodes(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    let g = state.store.lock().expect("vault mutex");
+    match g.list_nodes() {
+        Ok(nodes) => Json(nodes).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_request_thread_move(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MoveRequestPayload>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    match request_thread_move(&state, &id, &body.target_node_id) {
+        Ok(rec) => (StatusCode::ACCEPTED, Json(rec)).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+fn request_thread_move(
+    state: &WebState,
+    thread_id: &str,
+    target_node_id: &str,
+) -> Result<saif_bot_vault::ApprovalRequestRecord, (StatusCode, String)> {
+    let clean_target = target_node_id.trim();
+    if clean_target.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "target_node_id must not be empty".to_string(),
+        ));
+    }
+    let thread = {
+        let g = state.store.lock().expect("vault mutex");
+        g.get_thread(thread_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("thread '{thread_id}' not found"),
+                )
+            })?
+    };
+    if let Some(existing) = &thread.migrated_to_node {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("thread '{thread_id}' is already migrated to node '{existing}'"),
+        ));
+    }
+    let summary = format!(
+        "Move thread {} ({}) -> node {}",
+        thread.thread_id, thread.owner_node_id, clean_target
+    );
+    let payload = json!({
+        "from_node_id": thread.owner_node_id,
+        "target_node_id": clean_target,
+    })
+    .to_string();
+    let (rec, _rx) = state
+        .broker
+        .request_approval(thread_id, ApprovalKind::MoveThread, &summary, &payload, 600)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(rec)
 }
 
 async fn api_thread_diff(
@@ -762,6 +849,12 @@ async fn handle_client_frame(state: &WebState, frame: WsClientFrame) {
             decision,
         } => {
             let _ = state.broker.resolve_approval(&approval_id, decision, "pwa");
+        }
+        WsClientFrame::ThreadMove {
+            thread_id,
+            target_node_id,
+        } => {
+            let _ = request_thread_move(state, &thread_id, &target_node_id);
         }
         WsClientFrame::GitAction {
             thread_id,

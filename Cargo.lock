@@ -2227,6 +2227,7 @@ dependencies = [
  "clap",
  "saif-bot-core",
  "saif-bot-git",
+ "saif-bot-mesh",
  "saif-bot-runtime",
  "saif-bot-tui",
  "saif-bot-vault",
@@ -2255,6 +2256,7 @@ dependencies = [
  "ring",
  "saif-bot-core",
  "saif-bot-git",
+ "saif-bot-mesh",
  "saif-bot-pwa",
  "saif-bot-runtime",
  "saif-bot-tui",
@@ -2294,6 +2296,29 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "saif-bot-mesh"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "reqwest",
+ "ring",
+ "saif-bot-core",
+ "saif-bot-git",
+ "saif-bot-runtime",
+ "saif-bot-vault",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

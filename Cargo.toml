@@ -5,6 +5,7 @@ members = [
     "crates/saif-bot-vault",
     "crates/saif-bot-git",
     "crates/saif-bot-runtime",
+    "crates/saif-bot-mesh",
     "crates/saif-bot-web",
     "crates/saif-bot-tui",
     "crates/saif-bot-cli",

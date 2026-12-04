@@ -269,6 +269,46 @@ pub struct ApprovalRequestRecord {
     pub resolved_at: Option<i64>,
 }
 
+/// Persisted cross-node migration ledger row (`thread_migrations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMigrationRecord {
+    pub migration_id: String,
+    pub thread_id: String,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub patch_sha256: String,
+    pub patch_bytes: u64,
+    pub state: String,
+    pub created_at: i64,
+}
+
+/// Serializable snapshot of a persisted `turns` row for cross-node hydration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSnapshotRecord {
+    pub turn_id: String,
+    pub thread_id: String,
+    pub seq: i64,
+    pub profile_id: String,
+    pub harness: HarnessKind,
+    pub user_prompt: String,
+    pub status: String,
+    pub fallback_count: u32,
+    pub checkpoint_summary: Option<String>,
+    pub stop_reason: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// Serializable snapshot of a persisted `turn_events` row for cross-node hydration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEventSnapshotRecord {
+    pub turn_id: String,
+    pub thread_id: String,
+    pub event_kind: String,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
 /// Stored Web Push subscription (`push_subscriptions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushSubscriptionRecord {
@@ -353,52 +393,26 @@ impl VaultStore {
              FROM nodes
              ORDER BY node_id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let status_raw: String = row.get(9)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                status_raw,
-                row.get::<_, i64>(10)?,
-            ))
-        })?;
+        let rows = stmt.query_map([], map_node_row)?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                node_id,
-                hostname,
-                magic_dns,
-                tailscale_ip,
-                os,
-                total_ram_mb,
-                avail_ram_mb,
-                active_sessions,
-                max_sessions,
-                status_raw,
-                last_heartbeat_at,
-            ) = row?;
-            out.push(NodeSnapshot {
-                node_id,
-                hostname,
-                magic_dns,
-                tailscale_ip,
-                os,
-                total_ram_mb: u64::try_from(total_ram_mb.max(0)).unwrap_or(0),
-                avail_ram_mb: u64::try_from(avail_ram_mb.max(0)).unwrap_or(0),
-                active_sessions: u32::try_from(active_sessions.max(0)).unwrap_or(0),
-                max_sessions: u32::try_from(max_sessions.max(0)).unwrap_or(0),
-                status: status_raw.parse::<NodeStatus>()?,
-                last_heartbeat_at,
-            });
+            out.push(decode_node_row(row?)?);
         }
         Ok(out)
+    }
+
+    pub fn get_node(&self, node_id: &str) -> Result<Option<NodeSnapshot>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, hostname, magic_dns, tailscale_ip, os,
+                    total_ram_mb, avail_ram_mb, active_sessions, max_sessions, status, last_heartbeat_at
+             FROM nodes
+             WHERE node_id = ?1",
+        )?;
+        let row = stmt.query_row(params![node_id], map_node_row).optional()?;
+        match row {
+            Some(raw) => Ok(Some(decode_node_row(raw)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_profile(&self, profile: &LoginProfileRecord) -> Result<(), VaultError> {
@@ -1184,6 +1198,306 @@ impl VaultStore {
         )?;
         Ok(())
     }
+
+    pub fn insert_thread_migration(&self, rec: &ThreadMigrationRecord) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO thread_migrations (
+                migration_id, thread_id, from_node_id, to_node_id,
+                patch_sha256, patch_bytes, state, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.migration_id,
+                rec.thread_id,
+                rec.from_node_id,
+                rec.to_node_id,
+                rec.patch_sha256,
+                i64::try_from(rec.patch_bytes).unwrap_or(i64::MAX),
+                rec.state,
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_thread_migration_state(
+        &self,
+        migration_id: &str,
+        state: &str,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE thread_migrations SET state = ?2 WHERE migration_id = ?1",
+            params![migration_id, state],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_thread_migrations(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<ThreadMigrationRecord>, VaultError> {
+        let mut stmt = match thread_id {
+            Some(_) => self.conn.prepare(
+                "SELECT migration_id, thread_id, from_node_id, to_node_id,
+                        patch_sha256, patch_bytes, state, created_at
+                 FROM thread_migrations
+                 WHERE thread_id = ?1
+                 ORDER BY created_at DESC, migration_id ASC",
+            )?,
+            None => self.conn.prepare(
+                "SELECT migration_id, thread_id, from_node_id, to_node_id,
+                        patch_sha256, patch_bytes, state, created_at
+                 FROM thread_migrations
+                 ORDER BY created_at DESC, migration_id ASC",
+            )?,
+        };
+
+        let mapper = |row: &rusqlite::Row<'_>| {
+            let bytes_raw: i64 = row.get(5)?;
+            Ok(ThreadMigrationRecord {
+                migration_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                from_node_id: row.get(2)?,
+                to_node_id: row.get(3)?,
+                patch_sha256: row.get(4)?,
+                patch_bytes: u64::try_from(bytes_raw.max(0)).unwrap_or(0),
+                state: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        };
+
+        let mut out = Vec::new();
+        if let Some(tid) = thread_id {
+            let rows = stmt.query_map(params![tid], mapper)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let rows = stmt.query_map([], mapper)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically park a migrated source thread (`WHERE migrated_to_node IS NULL`) to prevent split-brain.
+    pub fn mark_thread_migrated(
+        &self,
+        thread_id: &str,
+        to_node_id: &str,
+        updated_at: i64,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE threads
+             SET migrated_to_node = ?2,
+                 inbox_state = 'idle',
+                 updated_at = ?3
+             WHERE thread_id = ?1 AND migrated_to_node IS NULL",
+            params![thread_id, to_node_id, updated_at],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_turns_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<TurnSnapshotRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, thread_id, seq, profile_id, harness, user_prompt, status,
+                    fallback_count, checkpoint_summary, stop_reason, started_at, finished_at
+             FROM turns
+             WHERE thread_id = ?1
+             ORDER BY seq ASC, started_at ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], map_turn_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(decode_turn_row(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_turn_events_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<TurnEventSnapshotRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, thread_id, event_kind, payload_json, created_at
+             FROM turn_events
+             WHERE thread_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok(TurnEventSnapshotRecord {
+                turn_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                event_kind: row.get(2)?,
+                payload_json: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Hydrate a migrated turn row onto `target_thread_id`, redacting prompt and summary fields.
+    pub fn hydrate_migrated_turn(
+        &self,
+        turn: &TurnSnapshotRecord,
+        target_thread_id: &str,
+    ) -> Result<(), VaultError> {
+        let clean_prompt = redact_sensitive_text(&turn.user_prompt);
+        let clean_summary = turn
+            .checkpoint_summary
+            .as_deref()
+            .map(redact_sensitive_text);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO turns (
+                turn_id, thread_id, seq, profile_id, harness, user_prompt, status,
+                fallback_count, checkpoint_summary, stop_reason, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                turn.turn_id,
+                target_thread_id,
+                turn.seq,
+                turn.profile_id,
+                turn.harness.as_str(),
+                clean_prompt,
+                turn.status,
+                i64::from(turn.fallback_count),
+                clean_summary,
+                turn.stop_reason,
+                turn.started_at,
+                turn.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+type RawNodeRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    i64,
+);
+
+fn map_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawNodeRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn decode_node_row(raw: RawNodeRow) -> Result<NodeSnapshot, VaultError> {
+    let (
+        node_id,
+        hostname,
+        magic_dns,
+        tailscale_ip,
+        os,
+        total_ram_mb,
+        avail_ram_mb,
+        active_sessions,
+        max_sessions,
+        status_raw,
+        last_heartbeat_at,
+    ) = raw;
+    Ok(NodeSnapshot {
+        node_id,
+        hostname,
+        magic_dns,
+        tailscale_ip,
+        os,
+        total_ram_mb: u64::try_from(total_ram_mb.max(0)).unwrap_or(0),
+        avail_ram_mb: u64::try_from(avail_ram_mb.max(0)).unwrap_or(0),
+        active_sessions: u32::try_from(active_sessions.max(0)).unwrap_or(0),
+        max_sessions: u32::try_from(max_sessions.max(0)).unwrap_or(0),
+        status: status_raw.parse::<NodeStatus>()?,
+        last_heartbeat_at,
+    })
+}
+
+type RawTurnRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
+fn map_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn decode_turn_row(raw: RawTurnRow) -> Result<TurnSnapshotRecord, VaultError> {
+    let (
+        turn_id,
+        thread_id,
+        seq,
+        profile_id,
+        harness_raw,
+        user_prompt,
+        status,
+        fallback_count,
+        checkpoint_summary,
+        stop_reason,
+        started_at,
+        finished_at,
+    ) = raw;
+    Ok(TurnSnapshotRecord {
+        turn_id,
+        thread_id,
+        seq,
+        profile_id,
+        harness: harness_raw.parse::<HarnessKind>()?,
+        user_prompt,
+        status,
+        fallback_count: u32::try_from(fallback_count.max(0)).unwrap_or(0),
+        checkpoint_summary,
+        stop_reason,
+        started_at,
+        finished_at,
+    })
 }
 
 type RawApprovalRow = (
@@ -1716,5 +2030,139 @@ mod tests {
             1
         );
         assert!(store.list_push_subscriptions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn thread_migration_ledger_check_constraint_mark_migrated_and_turn_snapshots() {
+        let store = VaultStore::open_in_memory().unwrap();
+        seed_node_and_profile(&store, "agy-01");
+        let got_node = store.get_node("local").unwrap().unwrap();
+        assert_eq!(got_node.tailscale_ip, "100.85.55.67");
+
+        store
+            .create_thread(NewThreadRecord {
+                thread_id: "thr-mig-src",
+                title: "Move me",
+                repo_root: "/repo",
+                worktree_path: "/tmp/wt/thr-mig-src",
+                branch_name: "saif/move-me",
+                base_commit_sha: "abc123",
+                allocated_port: Some(41010),
+                owner_node_id: "local",
+                active_profile_id: Some("agy-01"),
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Working,
+                mode_preference: ThreadMode::Chat,
+                pty_socket_path: None,
+                created_at: 200,
+            })
+            .unwrap();
+
+        store
+            .insert_turn_record(NewTurnRecord {
+                turn_id: "turn-m1",
+                thread_id: "thr-mig-src",
+                seq: 1,
+                profile_id: "agy-01",
+                harness: HarnessKind::Agy,
+                user_prompt: "inspect --token secret123",
+                started_at: 201,
+            })
+            .unwrap();
+        store
+            .finish_turn("turn-m1", "completed", Some("end_turn"), 0, Some("ok"), 205)
+            .unwrap();
+        store
+            .append_turn_event(
+                "turn-m1",
+                "thr-mig-src",
+                "text_delta",
+                "{\"d\":\"hi\"}",
+                202,
+            )
+            .unwrap();
+
+        let turns = store.list_turns_for_thread("thr-mig-src").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert!(!turns[0].user_prompt.contains("secret123"));
+        let events = store.list_turn_events_for_thread("thr-mig-src").unwrap();
+        assert_eq!(events.len(), 1);
+
+        // Hydrate turn onto another thread
+        store
+            .create_thread(NewThreadRecord {
+                thread_id: "thr-mig-dst",
+                title: "Move dst",
+                repo_root: "/repo",
+                worktree_path: "/tmp/wt/thr-mig-dst",
+                branch_name: "saif/move-dst",
+                base_commit_sha: "abc123",
+                allocated_port: Some(41020),
+                owner_node_id: "local",
+                active_profile_id: None,
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Done,
+                mode_preference: ThreadMode::Chat,
+                pty_socket_path: None,
+                created_at: 210,
+            })
+            .unwrap();
+        let mut turn_clone = turns[0].clone();
+        turn_clone.turn_id = "turn-m1-hydrated".into();
+        store
+            .hydrate_migrated_turn(&turn_clone, "thr-mig-dst")
+            .unwrap();
+        assert_eq!(store.list_turns_for_thread("thr-mig-dst").unwrap().len(), 1);
+
+        // SQLite CHECK (patch_bytes < 52428800) rejects >= 50 MiB
+        let oversize = ThreadMigrationRecord {
+            migration_id: "mig-too-big".into(),
+            thread_id: "thr-mig-src".into(),
+            from_node_id: "local".into(),
+            to_node_id: "gmktec".into(),
+            patch_sha256: "00".repeat(32),
+            patch_bytes: 52_428_800,
+            state: "prepared".into(),
+            created_at: 220,
+        };
+        assert!(store.insert_thread_migration(&oversize).is_err());
+
+        let valid = ThreadMigrationRecord {
+            migration_id: "mig-ok".into(),
+            thread_id: "thr-mig-src".into(),
+            from_node_id: "local".into(),
+            to_node_id: "gmktec".into(),
+            patch_sha256: "aa".repeat(32),
+            patch_bytes: 2048,
+            state: "prepared".into(),
+            created_at: 221,
+        };
+        store.insert_thread_migration(&valid).unwrap();
+        assert_eq!(
+            store
+                .update_thread_migration_state("mig-ok", "committed")
+                .unwrap(),
+            1
+        );
+        let migrations = store.list_thread_migrations(Some("thr-mig-src")).unwrap();
+        assert_eq!(migrations.len(), 1);
+        assert_eq!(migrations[0].state, "committed");
+
+        // mark_thread_migrated succeeds once, then prevents split-brain double migration
+        assert_eq!(
+            store
+                .mark_thread_migrated("thr-mig-src", "gmktec", 222)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .mark_thread_migrated("thr-mig-src", "macmini", 223)
+                .unwrap(),
+            0
+        );
+        let parked = store.get_thread("thr-mig-src").unwrap().unwrap();
+        assert_eq!(parked.migrated_to_node.as_deref(), Some("gmktec"));
+        assert_eq!(parked.inbox_state, InboxState::Idle);
     }
 }

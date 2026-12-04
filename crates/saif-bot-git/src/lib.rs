@@ -14,7 +14,10 @@ pub use diff::{
 };
 pub use error::GitError;
 pub use patch_bundle::{
-    export_clean_patch_bundle, verify_and_apply_patch_bundle, PatchBundleMeta,
+    export_clean_patch_bundle, verify_and_apply_patch_bundle,
+    verify_and_apply_patch_bundle_with_snapshot, AppliedPatchBundle, PatchBundleMeta,
     MAX_MIGRATION_BUNDLE_BYTES,
 };
-pub use worktree::{git_status_short, PortAllocator, WorktreeLease, WorktreeManager};
+pub use worktree::{
+    ensure_commit_available, git_status_short, PortAllocator, WorktreeLease, WorktreeManager,
+};
