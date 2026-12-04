@@ -545,3 +545,88 @@ fn mesh_init_keys_and_status_from_json_e2e() {
     assert_eq!(sv["self_node_id"], "saif-group");
     assert_eq!(sv["nodes"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn service_render_systemd_launchd_and_tailscale_serve_plan_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("saif-bot-home");
+    let unit_path = tmp.path().join("saif-bot.service");
+    let plist_path = tmp.path().join("com.ridlo.saif-bot.plist");
+
+    let systemd_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "service",
+            "render",
+            "--platform",
+            "systemd",
+            "--binary",
+            "/usr/local/bin/saif-bot",
+            "--web-bind",
+            "127.0.0.1:7421",
+            "--mesh-bind",
+            "100.85.55.67:7420",
+            "--trust-tailscale-header",
+            "--node-id",
+            "saif-group",
+            "--out",
+            unit_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        systemd_out.status.success(),
+        "service render systemd failed: {}",
+        String::from_utf8_lossy(&systemd_out.stderr)
+    );
+    let unit_text = fs::read_to_string(&unit_path).unwrap();
+    assert!(unit_text.contains("NoNewPrivileges=true"));
+    assert!(unit_text.contains("--mesh-bind 100.85.55.67:7420"));
+
+    let launchd_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "service",
+            "render",
+            "--platform",
+            "launchd",
+            "--binary",
+            "/opt/homebrew/bin/saif-bot",
+            "--out",
+            plist_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        launchd_out.status.success(),
+        "service render launchd failed: {}",
+        String::from_utf8_lossy(&launchd_out.stderr)
+    );
+    let plist_text = fs::read_to_string(&plist_path).unwrap();
+    assert!(plist_text.contains("<key>ProgramArguments</key>"));
+    assert!(plist_text.contains("/opt/homebrew/bin/saif-bot"));
+
+    let serve_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "service",
+            "tailscale-serve",
+            "--web-bind",
+            "127.0.0.1:7421",
+        ])
+        .output()
+        .unwrap();
+    assert!(serve_out.status.success());
+    let sv: Value = serde_json::from_slice(&serve_out.stdout).unwrap();
+    assert_eq!(sv["applied"], false);
+    assert_eq!(sv["plan"]["target_url"], "http://127.0.0.1:7421");
+    assert_eq!(
+        sv["plan"]["enable_cmd"],
+        serde_json::json!(["tailscale", "serve", "--bg", "http://127.0.0.1:7421"])
+    );
+}

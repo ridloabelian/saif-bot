@@ -5,6 +5,9 @@ use saif_bot_core::{
     NodeSnapshot, NodeStatus, TerminalScreenBuffer,
 };
 use saif_bot_git::{format_diff_review_prompt, parse_unified_diff, DiffLineKind};
+use saif_bot_mesh::{
+    is_tailscale_ip, parse_tailscale_status_json, DelegateScheduler, NodeCandidate,
+};
 use saif_bot_runtime::{
     classify_server_entry, parse_proc_meminfo, AdmissionDecision, ConfiguredMcpServer,
     HostMemorySnapshot, InboxDetector, InboxSignals, McpAuditReport, McpAuditSummary,
@@ -396,6 +399,100 @@ fn replay_diff_annotations_suite() {
                     let s = forbidden.as_str().unwrap();
                     assert!(!xml.contains(s), "case {id} leaked '{s}' in {xml}");
                 }
+            }
+            other => panic!("unexpected kind {other} in {id}"),
+        }
+    }
+}
+
+#[test]
+fn replay_mesh_discovery_and_scheduler_suite() {
+    let rows = load_jsonl("mesh_discovery_and_scheduler.jsonl");
+    assert!(rows.len() >= 10);
+    let cfg = GuardConfig::default();
+
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        match row["kind"].as_str().unwrap() {
+            "tailscale_ip" => {
+                let ip: std::net::IpAddr = row["ip"].as_str().unwrap().parse().unwrap();
+                assert_eq!(
+                    is_tailscale_ip(ip),
+                    row["expected"].as_bool().unwrap(),
+                    "case {id}"
+                );
+            }
+            "parse_topology" => {
+                let raw_json = serde_json::to_string(&row["raw"]).unwrap();
+                let topo = parse_tailscale_status_json(&raw_json).unwrap();
+                assert_eq!(
+                    topo.self_node.node_id,
+                    row["expected_self_id"].as_str().unwrap(),
+                    "case {id}"
+                );
+                assert_eq!(
+                    topo.self_node.tailscale_ip,
+                    row["expected_self_ip"].as_str().unwrap(),
+                    "case {id}"
+                );
+                assert_eq!(
+                    topo.self_node.magic_dns,
+                    row["expected_self_dns"].as_str().unwrap(),
+                    "case {id}"
+                );
+                let peer_ids: Vec<&str> = topo.peers.iter().map(|p| p.node_id.as_str()).collect();
+                let expected_ids: Vec<&str> = row["expected_peer_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(peer_ids, expected_ids, "case {id}");
+            }
+            "schedule_delegate" => {
+                let harness: HarnessKind = row["harness"].as_str().unwrap().parse().unwrap();
+                let mcp_est_mb = row["mcp_est_mb"].as_u64().unwrap();
+                let preferred = row["preferred_node"].as_str();
+                let candidates: Vec<NodeCandidate> = row["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let node_id = c["node_id"].as_str().unwrap().to_string();
+                        NodeCandidate {
+                            node: NodeSnapshot {
+                                node_id: node_id.clone(),
+                                hostname: node_id,
+                                magic_dns: "peer.tail55b8e3.ts.net".into(),
+                                tailscale_ip: "100.101.211.85".into(),
+                                os: "linux".into(),
+                                total_ram_mb: 32_768,
+                                avail_ram_mb: c["avail_ram_mb"].as_u64().unwrap(),
+                                active_sessions: c["active_sessions"].as_u64().unwrap() as u32,
+                                max_sessions: c["max_sessions"].as_u64().unwrap() as u32,
+                                status: c["status"].as_str().unwrap().parse().unwrap(),
+                                last_heartbeat_at: 100,
+                            },
+                            routable_profiles_for_harness: c["routable_profiles"].as_u64().unwrap()
+                                as u32,
+                            warm_repo: c["warm_repo"].as_bool().unwrap(),
+                            mesh_addr: None,
+                        }
+                    })
+                    .collect();
+                let picked = DelegateScheduler::pick_best(
+                    &candidates,
+                    harness,
+                    mcp_est_mb,
+                    &cfg,
+                    7420,
+                    preferred,
+                );
+                assert_eq!(
+                    picked.as_ref().map(|n| n.node_id.as_str()),
+                    row["expected_picked"].as_str(),
+                    "case {id}"
+                );
             }
             other => panic!("unexpected kind {other} in {id}"),
         }

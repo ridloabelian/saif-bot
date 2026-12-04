@@ -278,9 +278,66 @@ pub fn load_mcp_config_optional(
     load_mcp_config(config_path, mcp_dir)
 }
 
-/// Inspect live MCP processes by reading `/proc/<pid>/status` and `/proc/<pid>/cmdline` directly.
+/// Inspect live MCP processes (`/proc` on Linux, `ps -eo pid=,ppid=,rss=,command=` elsewhere).
 pub fn inspect_live_mcp_processes() -> Result<Vec<LiveMcpProcess>, GuardError> {
-    inspect_live_mcp_processes_from_proc(Path::new("/proc"), std::process::id())
+    #[cfg(target_os = "linux")]
+    {
+        inspect_live_mcp_processes_from_proc(Path::new("/proc"), std::process::id())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,rss=,command="])
+            .output()
+            .map_err(|source| GuardError::Io {
+                path: PathBuf::from("ps"),
+                source,
+            })?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_ps_mcp_processes(
+            &String::from_utf8_lossy(&out.stdout),
+            std::process::id(),
+        ))
+    }
+}
+
+/// Pure parser for BSD/POSIX `ps -eo pid=,ppid=,rss=,command=` output (used on macOS).
+pub fn parse_ps_mcp_processes(ps_output: &str, self_pid: u32) -> Vec<LiveMcpProcess> {
+    let mut procs = Vec::new();
+    for line in ps_output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(rss_kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let cmd = parts.collect::<Vec<_>>().join(" ");
+        if cmd.is_empty() || cmd.contains("mcp_audit.py") {
+            continue;
+        }
+        if !LIVE_PROCESS_PATTERNS.iter().any(|pat| cmd.contains(pat)) {
+            continue;
+        }
+        let rss_mb = ((rss_kb as f64 / 1024.0) * 10.0).round() / 10.0;
+        procs.push(LiveMcpProcess {
+            pid,
+            ppid,
+            rss_kb,
+            rss_mb,
+            cmd,
+        });
+    }
+    procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb).then_with(|| a.pid.cmp(&b.pid)));
+    procs
 }
 
 /// Testable `/proc` reader supporting mock proc trees.
@@ -624,5 +681,20 @@ mod tests {
         let summary = summarize_mcp_report(cfg_report, procs, advisories);
         assert_eq!(summary.summary.full_session_mcp_mb, 160);
         assert_eq!(summary.summary.slim_session_mcp_mb, 20);
+    }
+
+    #[test]
+    fn parses_bsd_ps_output_for_macos_mcp_processes() {
+        let ps = "\
+  101     1   12000 /usr/bin/zsh -l
+  205   101  165680 node /Users/ridlo/.npm/_npx/abc/node_modules/.bin/mcp-server-cloudflare
+  309   101   20480 /opt/homebrew/bin/github-mcp-server stdio
+  999   101   50000 node mcp-server-self-ignore
+";
+        let procs = parse_ps_mcp_processes(ps, 999);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 205);
+        assert_eq!(procs[0].rss_kb, 165680);
+        assert_eq!(procs[1].pid, 309);
     }
 }

@@ -25,11 +25,11 @@ pub use harness_probe::{probe_local_binaries, BinaryProbe};
 pub use inbox::{is_interactive_pty_prompt, InboxDetector, InboxSignals};
 pub use mcp_audit::{
     build_advisories, classify_server_entry, inspect_live_mcp_processes,
-    inspect_live_mcp_processes_from_proc, load_mcp_config, load_mcp_config_optional, run_mcp_audit,
-    run_mcp_audit_optional, ConfiguredMcpServer, LiveMcpProcess, McpAdvisory, McpAuditReport,
-    McpAuditSummary, McpConfigReport, McpServerKind,
+    inspect_live_mcp_processes_from_proc, load_mcp_config, load_mcp_config_optional,
+    parse_ps_mcp_processes, run_mcp_audit, run_mcp_audit_optional, ConfiguredMcpServer,
+    LiveMcpProcess, McpAdvisory, McpAuditReport, McpAuditSummary, McpConfigReport, McpServerKind,
 };
-pub use meminfo::{parse_proc_meminfo, read_host_memory, HostMemorySnapshot};
+pub use meminfo::{parse_macos_memory, parse_proc_meminfo, read_host_memory, HostMemorySnapshot};
 pub use pty_mux::{
     PtyIpcClientMsg, PtyIpcServerMsg, PtySessionConfig, PtySocketClient, PtySocketServer,
     PtySupervisor,

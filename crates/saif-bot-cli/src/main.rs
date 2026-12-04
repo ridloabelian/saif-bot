@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
+
+mod service;
 use saif_bot_core::{
     load_or_default_config, resolve_home_dir, AccountState, ApprovalDecision,
     DiffAnnotationPayload, HarnessKind, InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus,
@@ -31,6 +33,10 @@ use saif_bot_web::{
     WebState,
 };
 use serde::Serialize;
+use service::{
+    build_tailscale_serve_plan, render_launchd_plist, render_systemd_unit, ServicePlatform,
+    ServiceRenderOptions,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +77,8 @@ enum TopCommand {
     Thread(ThreadArgs),
     /// Tailscale Mesh RPC discovery, signed ping, delegate_task, and mesh server
     Mesh(MeshArgs),
+    /// Render systemd/launchd service units and configure `tailscale serve` HTTPS ingress
+    Service(ServiceArgs),
     /// Run the HTTP/WebSocket control plane daemon serving the embedded WASM PWA
     Daemon(DaemonArgs),
     /// Launch the native `ratatui` SSH terminal UI
@@ -81,6 +89,42 @@ enum TopCommand {
     Deny { approval_id: String },
     /// Manage Web Push VAPID keys
     Push(PushArgs),
+}
+
+#[derive(Debug, Args)]
+struct ServiceArgs {
+    #[command(subcommand)]
+    command: ServiceCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Render a systemd (--user) unit or macOS launchd plist for `saif-bot daemon`
+    Render {
+        #[arg(long, value_enum)]
+        platform: ServicePlatform,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        web_bind: Option<String>,
+        #[arg(long)]
+        mesh_bind: Option<String>,
+        #[arg(long)]
+        trust_tailscale_header: bool,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long, default_value = "com.ridlo.saif-bot")]
+        label: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Emit or apply `tailscale serve --bg` HTTPS reverse-proxy commands for the Web/PWA UI
+    TailscaleServe {
+        #[arg(long)]
+        web_bind: Option<String>,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -520,6 +564,33 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 &home, &cfg, &target, &repo, &title, &harness, &prompt, profile, node_id, secret,
                 json,
             ),
+        },
+        TopCommand::Service(s) => match s.command {
+            ServiceCommand::Render {
+                platform,
+                binary,
+                web_bind,
+                mesh_bind,
+                trust_tailscale_header,
+                node_id,
+                label,
+                out,
+            } => cmd_service_render(
+                &home,
+                &cfg,
+                platform,
+                binary,
+                web_bind,
+                mesh_bind,
+                trust_tailscale_header,
+                node_id,
+                label,
+                out,
+                json,
+            ),
+            ServiceCommand::TailscaleServe { web_bind, apply } => {
+                cmd_service_tailscale_serve(&cfg, web_bind, apply, json)
+            }
         },
         TopCommand::Daemon(args) => cmd_daemon(&home, &cfg, args),
         TopCommand::Tui(args) => cmd_tui(&home, args),
@@ -2101,6 +2172,118 @@ fn cmd_thread_move(
             outcome.remote_allocated_port,
             outcome.bundle_meta.blocked_files.len()
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_service_render(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    platform: ServicePlatform,
+    binary: Option<PathBuf>,
+    web_bind: Option<String>,
+    mesh_bind: Option<String>,
+    trust_tailscale_header: bool,
+    node_id: Option<String>,
+    label: String,
+    out: Option<PathBuf>,
+    json: bool,
+) -> Result<ExitCode> {
+    let default_bin = std::env::current_exe().unwrap_or_else(|_| {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/bin/saif-bot"))
+            .unwrap_or_else(|| PathBuf::from("saif-bot"))
+    });
+    let opts = ServiceRenderOptions {
+        binary_path: binary.unwrap_or(default_bin),
+        saif_bot_home: home.to_path_buf(),
+        web_bind: web_bind.unwrap_or_else(|| cfg.web_bind_addr.clone()),
+        mesh_bind,
+        trust_tailscale_header,
+        node_id,
+        label,
+    };
+    let rendered = match platform {
+        ServicePlatform::Systemd => render_systemd_unit(&opts),
+        ServicePlatform::Launchd => render_launchd_plist(&opts),
+    };
+    if let Some(dest) = &out {
+        saif_bot_core::atomic_write_bytes(dest, rendered.as_bytes(), false)
+            .with_context(|| format!("failed writing service unit to {}", dest.display()))?;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "platform": platform,
+                "written_to": out,
+                "options": opts,
+                "content": rendered,
+            }))?
+        );
+    } else if let Some(dest) = &out {
+        println!("Wrote {:?} unit to {}", platform, dest.display());
+    } else {
+        print!("{rendered}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_service_tailscale_serve(
+    cfg: &SaifBotConfig,
+    web_bind: Option<String>,
+    apply: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let bind = web_bind.unwrap_or_else(|| cfg.web_bind_addr.clone());
+    let plan = build_tailscale_serve_plan(&bind).map_err(anyhow::Error::msg)?;
+
+    if apply {
+        let out = Command::new(&plan.enable_cmd[0])
+            .args(&plan.enable_cmd[1..])
+            .output()
+            .context("failed executing `tailscale serve`")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "`tailscale serve` failed ({}): {}",
+                out.status,
+                stderr.trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "applied": true,
+                    "plan": plan,
+                    "stdout": stdout,
+                }))?
+            );
+        } else {
+            println!("Applied `tailscale serve` for {}", plan.target_url);
+            if !stdout.is_empty() {
+                println!("{stdout}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "applied": false,
+                "plan": plan,
+            }))?
+        );
+    } else {
+        println!("Tailscale Serve dry-run plan (pass `--apply` to execute):");
+        println!("  Enable: {}", plan.enable_cmd.join(" "));
+        println!("  Status: {}", plan.status_cmd.join(" "));
+        println!("  Reset:  {}", plan.reset_cmd.join(" "));
     }
     Ok(ExitCode::SUCCESS)
 }

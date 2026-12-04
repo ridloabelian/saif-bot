@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check zero todo!/unimplemented! stubs
+        run: |
+          if grep -rn --include="*.rs" -E "todo!|unimplemented!" crates/; then
+            exit 1
+          fi
+
+      - name: Format check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/saif-bot-pwa/Cargo.toml --all -- --check
+
+      - name: Clippy workspace & WASM PWA
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/saif-bot-pwa/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check WASM compatibility for core crate
+        run: cargo check -p saif-bot-core --target wasm32-unknown-unknown
+
+      - name: Test workspace & WASM PWA
+        run: |
+          cargo test --workspace
+          cargo test --manifest-path crates/saif-bot-pwa/Cargo.toml
+
+      - name: Verify WASM PWA asset parity
+        run: |
+          cargo build --manifest-path crates/saif-bot-pwa/Cargo.toml --target wasm32-unknown-unknown --release
+          python3 - <<'PY'
+          def read_leb(b, i):
+              v = s = 0
+              while True:
+                  c = b[i]; i += 1
+                  v |= (c & 0x7f) << s
+                  if not (c & 0x80):
+                      return v, i
+                  s += 7
+
+          def wasm_exports(path):
+              b = open(path, "rb").read()
+              assert b[:8] == b"\x00asm\x01\x00\x00\x00", f"{path}: invalid WASM header"
+              assert 0 < len(b) < 512 * 1024, f"{path}: unexpected WASM size {len(b)}"
+              i = 8
+              while i < len(b):
+                  sid = b[i]; i += 1
+                  slen, i = read_leb(b, i)
+                  end = i + slen
+                  if sid == 7:
+                      cnt, p = read_leb(b, i)
+                      out = []
+                      for _ in range(cnt):
+                          nlen, p = read_leb(b, p)
+                          name = b[p:p + nlen].decode("utf-8")
+                          p += nlen
+                          kind = b[p]; p += 1
+                          _, p = read_leb(b, p)
+                          out.append((name, kind))
+                      return out
+                  i = end
+              return []
+
+          built = wasm_exports("crates/saif-bot-pwa/target/wasm32-unknown-unknown/release/saif_bot_pwa.wasm")
+          asset = wasm_exports("crates/saif-bot-web/assets/saif_bot_pwa.wasm")
+          assert asset, "committed WASM asset exports must not be empty"
+          assert built == asset, f"WASM export mismatch: built={built} asset={asset}"
+          print(f"WASM ABI parity verified ({len(asset)} exports)")
+          PY
+
+      - name: Build release binary & enforce < 16 MiB footprint
+        run: |
+          cargo build --release --bin saif-bot
+          SIZE=$(stat -c %s target/release/saif-bot)
+          echo "target/release/saif-bot size: ${SIZE} bytes"
+          test "$SIZE" -lt 16777216
+          ./target/release/saif-bot --version
