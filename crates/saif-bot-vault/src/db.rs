@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use saif_bot_core::{
-    redact_sensitive_text, AccountState, HarnessKind, InboxState, LoginProfileRecord, NodeSnapshot,
-    NodeStatus, QuotaBucket, ThreadMode, ThreadSummary,
+    redact_sensitive_text, AccountState, ApprovalKind, HarnessKind, InboxState, LoginProfileRecord,
+    NodeSnapshot, NodeStatus, QuotaBucket, ThreadMode, ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -252,6 +252,33 @@ pub struct DiffAnnotationRecord {
     pub dispatched_turn_id: Option<String>,
     pub status: String,
     pub created_at: i64,
+}
+
+/// Interactive human-approval request persisted in `approval_requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequestRecord {
+    pub approval_id: String,
+    pub thread_id: String,
+    pub kind: ApprovalKind,
+    pub summary: String,
+    pub payload_json: String,
+    pub status: String,
+    pub resolved_via: Option<String>,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+/// Stored Web Push subscription (`push_subscriptions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSubscriptionRecord {
+    pub sub_id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth_secret: String,
+    pub device_label: String,
+    pub created_at: i64,
+    pub last_sent_at: Option<i64>,
 }
 
 impl VaultStore {
@@ -973,6 +1000,245 @@ impl VaultStore {
         }
         Ok(out)
     }
+
+    pub fn update_thread_mode(
+        &self,
+        thread_id: &str,
+        mode: ThreadMode,
+        updated_at: i64,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE threads SET mode_preference = ?2, updated_at = ?3 WHERE thread_id = ?1",
+            params![thread_id, mode.as_str(), updated_at],
+        )?;
+        Ok(changed)
+    }
+
+    /// Persist an interactive approval request after redacting and clipping summary to 512 chars.
+    pub fn insert_approval_request(&self, req: &ApprovalRequestRecord) -> Result<(), VaultError> {
+        let clean_summary = redact_sensitive_text(&req.summary);
+        let clipped_summary = truncate_chars(&clean_summary, 512);
+        let clean_payload = redact_sensitive_text(&req.payload_json);
+        self.conn.execute(
+            "INSERT INTO approval_requests (
+                approval_id, thread_id, kind, summary, payload_json, status,
+                resolved_via, expires_at, created_at, resolved_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                req.approval_id,
+                req.thread_id,
+                req.kind.as_str(),
+                clipped_summary,
+                clean_payload,
+                req.status,
+                req.resolved_via,
+                req.expires_at,
+                req.created_at,
+                req.resolved_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_approval_request(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<ApprovalRequestRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT approval_id, thread_id, kind, summary, payload_json, status,
+                    resolved_via, expires_at, created_at, resolved_at
+             FROM approval_requests
+             WHERE approval_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![approval_id], map_approval_row)
+            .optional()?;
+        match row {
+            Some(raw) => Ok(Some(decode_approval_row(raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_approval_requests(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ApprovalRequestRecord>, VaultError> {
+        let mut stmt = match status_filter {
+            Some(_) => self.conn.prepare(
+                "SELECT approval_id, thread_id, kind, summary, payload_json, status,
+                        resolved_via, expires_at, created_at, resolved_at
+                 FROM approval_requests
+                 WHERE status = ?1
+                 ORDER BY created_at DESC, approval_id ASC",
+            )?,
+            None => self.conn.prepare(
+                "SELECT approval_id, thread_id, kind, summary, payload_json, status,
+                        resolved_via, expires_at, created_at, resolved_at
+                 FROM approval_requests
+                 ORDER BY created_at DESC, approval_id ASC",
+            )?,
+        };
+        let mut out = Vec::new();
+        if let Some(status) = status_filter {
+            let rows = stmt.query_map(params![status], map_approval_row)?;
+            for r in rows {
+                out.push(decode_approval_row(r?)?);
+            }
+        } else {
+            let rows = stmt.query_map([], map_approval_row)?;
+            for r in rows {
+                out.push(decode_approval_row(r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically resolve a pending approval request (`WHERE status = 'pending'`).
+    pub fn resolve_approval_request(
+        &self,
+        approval_id: &str,
+        status: &str,
+        resolved_via: &str,
+        resolved_at: i64,
+    ) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE approval_requests
+             SET status = ?2,
+                 resolved_via = ?3,
+                 resolved_at = ?4
+             WHERE approval_id = ?1 AND status = 'pending'",
+            params![approval_id, status, resolved_via, resolved_at],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn expire_pending_approvals(&self, now_epoch: i64) -> Result<usize, VaultError> {
+        let changed = self.conn.execute(
+            "UPDATE approval_requests
+             SET status = 'expired',
+                 resolved_at = ?1
+             WHERE status = 'pending' AND expires_at <= ?1",
+            params![now_epoch],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn upsert_push_subscription(&self, sub: &PushSubscriptionRecord) -> Result<(), VaultError> {
+        self.conn.execute(
+            "INSERT INTO push_subscriptions (
+                sub_id, endpoint, p256dh, auth_secret, device_label, created_at, last_sent_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh,
+                auth_secret = excluded.auth_secret,
+                device_label = excluded.device_label",
+            params![
+                sub.sub_id,
+                sub.endpoint,
+                sub.p256dh,
+                sub.auth_secret,
+                sub.device_label,
+                sub.created_at,
+                sub.last_sent_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_push_subscriptions(&self) -> Result<Vec<PushSubscriptionRecord>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sub_id, endpoint, p256dh, auth_secret, device_label, created_at, last_sent_at
+             FROM push_subscriptions
+             ORDER BY created_at DESC, sub_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PushSubscriptionRecord {
+                sub_id: row.get(0)?,
+                endpoint: row.get(1)?,
+                p256dh: row.get(2)?,
+                auth_secret: row.get(3)?,
+                device_label: row.get(4)?,
+                created_at: row.get(5)?,
+                last_sent_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_push_subscription(&self, endpoint: &str) -> Result<usize, VaultError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn touch_push_subscription(&self, sub_id: &str, sent_at: i64) -> Result<(), VaultError> {
+        self.conn.execute(
+            "UPDATE push_subscriptions SET last_sent_at = ?2 WHERE sub_id = ?1",
+            params![sub_id, sent_at],
+        )?;
+        Ok(())
+    }
+}
+
+type RawApprovalRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<i64>,
+);
+
+fn map_approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawApprovalRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn decode_approval_row(raw: RawApprovalRow) -> Result<ApprovalRequestRecord, VaultError> {
+    let (
+        approval_id,
+        thread_id,
+        kind_raw,
+        summary,
+        payload_json,
+        status,
+        resolved_via,
+        expires_at,
+        created_at,
+        resolved_at,
+    ) = raw;
+    Ok(ApprovalRequestRecord {
+        approval_id,
+        thread_id,
+        kind: kind_raw.parse::<ApprovalKind>()?,
+        summary,
+        payload_json,
+        status,
+        resolved_via,
+        expires_at,
+        created_at,
+        resolved_at,
+    })
 }
 
 type RawProfileRow = (
@@ -1342,5 +1608,113 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(store.list_threads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn approvals_atomic_resolve_expiry_and_push_subscriptions_crud() {
+        let store = VaultStore::open_in_memory().unwrap();
+        seed_node_and_profile(&store, "agy-01");
+        store
+            .create_thread(NewThreadRecord {
+                thread_id: "thr-w3",
+                title: "Wave 3 thread",
+                repo_root: "/repo",
+                worktree_path: "/tmp/wt/thr-w3",
+                branch_name: "saif/wave3",
+                base_commit_sha: "abc123",
+                allocated_port: Some(41000),
+                owner_node_id: "local",
+                active_profile_id: Some("agy-01"),
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Idle,
+                mode_preference: ThreadMode::Chat,
+                pty_socket_path: None,
+                created_at: 100,
+            })
+            .unwrap();
+
+        store
+            .update_thread_mode("thr-w3", ThreadMode::Terminal, 101)
+            .unwrap();
+        assert_eq!(
+            store.get_thread("thr-w3").unwrap().unwrap().mode_preference,
+            ThreadMode::Terminal
+        );
+
+        let req = ApprovalRequestRecord {
+            approval_id: "apr-1".into(),
+            thread_id: "thr-w3".into(),
+            kind: ApprovalKind::GitPush,
+            summary: "Push branch with Bearer top-secret-token-123456".into(),
+            payload_json: "{\"token\":\"sk-ant-secret1234567890\"}".into(),
+            status: "pending".into(),
+            resolved_via: None,
+            expires_at: 500,
+            created_at: 100,
+            resolved_at: None,
+        };
+        store.insert_approval_request(&req).unwrap();
+        let loaded = store.get_approval_request("apr-1").unwrap().unwrap();
+        assert!(!loaded.summary.contains("top-secret-token-123456"));
+        assert!(!loaded.payload_json.contains("sk-ant-secret1234567890"));
+
+        assert_eq!(
+            store
+                .resolve_approval_request("apr-1", "approved", "telegram", 200)
+                .unwrap(),
+            1
+        );
+        // Double resolve must be a no-op (atomic pending guard).
+        assert_eq!(
+            store
+                .resolve_approval_request("apr-1", "denied", "cli", 201)
+                .unwrap(),
+            0
+        );
+
+        let req_exp = ApprovalRequestRecord {
+            approval_id: "apr-exp".into(),
+            thread_id: "thr-w3".into(),
+            kind: ApprovalKind::ToolExec,
+            summary: "Run cargo test".into(),
+            payload_json: "{}".into(),
+            status: "pending".into(),
+            resolved_via: None,
+            expires_at: 250,
+            created_at: 100,
+            resolved_at: None,
+        };
+        store.insert_approval_request(&req_exp).unwrap();
+        assert_eq!(store.expire_pending_approvals(300).unwrap(), 1);
+        assert_eq!(
+            store
+                .get_approval_request("apr-exp")
+                .unwrap()
+                .unwrap()
+                .status,
+            "expired"
+        );
+
+        let sub = PushSubscriptionRecord {
+            sub_id: "sub-1".into(),
+            endpoint: "https://web.push.apple.com/Q123".into(),
+            p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM".into(),
+            auth_secret: "tBHItJI5svbpez7KI4CCXg".into(),
+            device_label: "iPhone Safari".into(),
+            created_at: 100,
+            last_sent_at: None,
+        };
+        store.upsert_push_subscription(&sub).unwrap();
+        store.touch_push_subscription("sub-1", 210).unwrap();
+        let subs = store.list_push_subscriptions().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].last_sent_at, Some(210));
+        assert_eq!(
+            store
+                .delete_push_subscription("https://web.push.apple.com/Q123")
+                .unwrap(),
+            1
+        );
+        assert!(store.list_push_subscriptions().unwrap().is_empty());
     }
 }

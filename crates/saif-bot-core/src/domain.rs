@@ -16,6 +16,8 @@ pub enum DomainError {
     UnknownNodeStatus(String),
     #[error("unknown thread mode: '{0}'")]
     UnknownThreadMode(String),
+    #[error("unknown approval kind: '{0}'")]
+    UnknownApprovalKind(String),
     #[error("quota bucket '{bucket_id}' has invalid remaining_fraction: {value}")]
     InvalidQuotaFraction { bucket_id: String, value: String },
 }
@@ -253,6 +255,37 @@ pub enum ApprovalKind {
     GitPush,
     PrCreate,
     MoveThread,
+}
+
+impl ApprovalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolExec => "tool_exec",
+            Self::GitPush => "git_push",
+            Self::PrCreate => "pr_create",
+            Self::MoveThread => "move_thread",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApprovalKind {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tool_exec" | "tool-exec" => Ok(Self::ToolExec),
+            "git_push" | "git-push" => Ok(Self::GitPush),
+            "pr_create" | "pr-create" => Ok(Self::PrCreate),
+            "move_thread" | "move-thread" => Ok(Self::MoveThread),
+            other => Err(DomainError::UnknownApprovalKind(other.to_string())),
+        }
+    }
 }
 
 /// Operator verdict on an interactive approval prompt.

@@ -2,8 +2,9 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use saif_bot_core::{
-    load_or_default_config, resolve_home_dir, AccountState, DiffAnnotationPayload, HarnessKind,
-    InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus, SaifBotConfig, ThreadMode,
+    load_or_default_config, resolve_home_dir, AccountState, ApprovalDecision,
+    DiffAnnotationPayload, HarnessKind, InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus,
+    SaifBotConfig, ThreadMode,
 };
 use saif_bot_git::{
     collect_worktree_diff, export_clean_patch_bundle, format_diff_review_prompt, WorktreeManager,
@@ -14,15 +15,22 @@ use saif_bot_runtime::{
     run_mcp_audit_optional, AdmissionDecision, BinaryProbe, HostMemorySnapshot, McpAuditReport,
     SaifGuard,
 };
+use saif_bot_tui::{run_tui, TuiConnectConfig};
 use saif_bot_vault::{
     classify_quota_state, parse_agy_usage_json, CandidateProfile, CapsuleLayout, CapsuleManager,
     DiffAnnotationRecord, FallbackFsm, NewThreadRecord, SecretScope, VaultStore,
+};
+use saif_bot_web::{
+    serve, spawn_long_poll_loop, TelegramApprovalAdapter, TelegramConfig, VapidKeys, WebConfig,
+    WebState,
 };
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -54,6 +62,51 @@ enum TopCommand {
     Profile(ProfileArgs),
     /// Manage isolated git worktrees, unified diffs, annotations, and clean patch bundles
     Thread(ThreadArgs),
+    /// Run the HTTP/WebSocket control plane daemon serving the embedded WASM PWA
+    Daemon(DaemonArgs),
+    /// Launch the native `ratatui` SSH terminal UI
+    Tui(TuiArgs),
+    /// Approve a pending ApprovalBroker request from the CLI
+    Approve { approval_id: String },
+    /// Deny a pending ApprovalBroker request from the CLI
+    Deny { approval_id: String },
+    /// Manage Web Push VAPID keys
+    Push(PushArgs),
+}
+
+#[derive(Debug, Args)]
+struct DaemonArgs {
+    #[arg(long)]
+    bind: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+    #[arg(long)]
+    trust_tailscale_header: bool,
+    #[arg(long)]
+    allow_non_loopback: bool,
+}
+
+#[derive(Debug, Args)]
+struct TuiArgs {
+    #[arg(long)]
+    ws_url: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct PushArgs {
+    #[command(subcommand)]
+    command: PushCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PushCommand {
+    /// Generate a P-256 VAPID keypair and store it in ~/.saif-bot/.env (0600)
+    GenerateVapid {
+        #[arg(long, default_value = "mailto:admin@ridlo.id")]
+        subject: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -327,6 +380,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 prune_worktree,
                 delete_branch,
             } => cmd_thread_stop(&home, &thread_id, prune_worktree, delete_branch, json),
+        },
+        TopCommand::Daemon(args) => cmd_daemon(&home, &cfg, args),
+        TopCommand::Tui(args) => cmd_tui(&home, args),
+        TopCommand::Approve { approval_id } => {
+            cmd_resolve_approval(&home, &approval_id, ApprovalDecision::Approve, json)
+        }
+        TopCommand::Deny { approval_id } => {
+            cmd_resolve_approval(&home, &approval_id, ApprovalDecision::Deny, json)
+        }
+        TopCommand::Push(p) => match p.command {
+            PushCommand::GenerateVapid { subject } => {
+                cmd_push_generate_vapid(&home, &subject, json)
+            }
         },
     }
 }
@@ -1272,5 +1338,184 @@ fn cmd_thread_stop(
     } else {
         println!("Stopped thread '{}' (pruned={})", thread_id, prune_worktree);
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_push_generate_vapid(home: &Path, subject: &str, json: bool) -> Result<ExitCode> {
+    let keys = VapidKeys::generate(subject)?;
+    SecretScope::write_secret_to_env(home, "SAIF_BOT_VAPID_PUBLIC", &keys.public_key_b64url)?;
+    SecretScope::write_secret_to_env(home, "SAIF_BOT_VAPID_PRIVATE", &keys.private_pkcs8_b64url)?;
+    SecretScope::write_secret_to_env(home, "SAIF_BOT_VAPID_SUBJECT", &keys.subject)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "public_key": keys.public_key_b64url,
+                "subject": keys.subject,
+                "env_file": home.join(".env"),
+            }))?
+        );
+    } else {
+        println!(
+            "Generated P-256 VAPID keys in {} (0600)\nPublic key: {}",
+            home.join(".env").display(),
+            keys.public_key_b64url
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_resolve_approval(
+    home: &Path,
+    approval_id: &str,
+    decision: ApprovalDecision,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let now = Utc::now().timestamp();
+    let _ = store.expire_pending_approvals(now)?;
+    let next_status = match decision {
+        ApprovalDecision::Approve => "approved",
+        ApprovalDecision::Deny => "denied",
+    };
+    let changed = store.resolve_approval_request(approval_id, next_status, "cli", now)?;
+    if changed == 0 {
+        match store.get_approval_request(approval_id)? {
+            None => bail!("approval '{approval_id}' not found"),
+            Some(existing) => bail!(
+                "approval '{}' is already resolved with status '{}'",
+                existing.approval_id,
+                existing.status
+            ),
+        }
+    }
+    let updated = store
+        .get_approval_request(approval_id)?
+        .context("approval disappeared after resolve")?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&updated)?);
+    } else {
+        println!(
+            "Resolved '{}' -> {} (via cli)",
+            updated.approval_id, updated.status
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let scope = SecretScope::load_from_home(home, false, true);
+
+    let auth_token = match args
+        .token
+        .or_else(|| scope.get_secret("SAIF_BOT_AUTH_TOKEN"))
+    {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => {
+            let generated = Uuid::new_v4().to_string();
+            SecretScope::write_secret_to_env(home, "SAIF_BOT_AUTH_TOKEN", &generated)?;
+            generated
+        }
+    };
+
+    let vapid_keys = match (
+        scope.get_secret("SAIF_BOT_VAPID_PUBLIC"),
+        scope.get_secret("SAIF_BOT_VAPID_PRIVATE"),
+    ) {
+        (Some(pub_k), Some(priv_k)) => {
+            let subj = scope
+                .get_secret("SAIF_BOT_VAPID_SUBJECT")
+                .unwrap_or_else(|| "mailto:admin@ridlo.id".to_string());
+            VapidKeys::from_encoded(pub_k, priv_k, subj).ok()
+        }
+        _ => None,
+    };
+
+    let telegram = match (
+        scope.get_secret("TELEGRAM_BOT_TOKEN"),
+        scope.get_secret("TELEGRAM_ALLOWED_CHAT_IDS"),
+    ) {
+        (Some(tok), Some(ids_raw)) => {
+            let ids: Vec<i64> = ids_raw
+                .split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .collect();
+            if ids.is_empty() {
+                None
+            } else {
+                Some(TelegramConfig::new(tok, ids))
+            }
+        }
+        _ => None,
+    };
+
+    let bind_addr = args.bind.unwrap_or_else(|| cfg.web_bind_addr.clone());
+    let web_cfg = WebConfig {
+        bind_addr: bind_addr.clone(),
+        auth_token: auth_token.clone(),
+        trust_tailscale_header: args.trust_tailscale_header,
+        allow_non_loopback: args.allow_non_loopback,
+        vapid_keys,
+        telegram: telegram.clone(),
+    };
+
+    let store_arc = Arc::new(Mutex::new(store));
+    let state = WebState::new(
+        home.to_path_buf(),
+        cfg.clone(),
+        web_cfg.clone(),
+        Arc::clone(&store_arc),
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let cancel = CancellationToken::new();
+        let tg_handle = telegram
+            .and_then(|tg_cfg| TelegramApprovalAdapter::new(tg_cfg).ok())
+            .map(|adapter| {
+                spawn_long_poll_loop(
+                    adapter,
+                    Arc::clone(&state.broker),
+                    Arc::clone(&store_arc),
+                    cancel.clone(),
+                )
+            });
+
+        let sig_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            sig_cancel.cancel();
+        });
+
+        eprintln!("saif-bot daemon listening on http://{bind_addr}");
+        let res = serve(&web_cfg, state, cancel).await;
+        if let Some(h) = tg_handle {
+            h.abort();
+        }
+        res
+    })?;
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_tui(home: &Path, args: TuiArgs) -> Result<ExitCode> {
+    let scope = SecretScope::load_from_home(home, false, true);
+    let token = args
+        .token
+        .or_else(|| scope.get_secret("SAIF_BOT_AUTH_TOKEN"));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_tui(TuiConnectConfig {
+        ws_url: args.ws_url,
+        bearer_token: token,
+        saif_bot_home: home.to_path_buf(),
+    }))?;
     Ok(ExitCode::SUCCESS)
 }

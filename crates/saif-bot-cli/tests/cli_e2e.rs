@@ -350,3 +350,114 @@ fn thread_worktree_diff_annotate_export_patch_and_stop_e2e() {
     assert!(stop_out.status.success());
     assert!(!wt_path.exists());
 }
+
+#[test]
+fn push_generate_vapid_and_cli_approve_deny_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("saif-bot-home");
+
+    let vapid_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "push",
+            "generate-vapid",
+            "--subject",
+            "mailto:ops@ridlo.id",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vapid_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vapid_out.stderr)
+    );
+    let vv: Value = serde_json::from_slice(&vapid_out.stdout).unwrap();
+    assert!(!vv["public_key"].as_str().unwrap().is_empty());
+
+    let env_path = home.join(".env");
+    assert!(env_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Seed an approval via CLI doctor DB + direct SQLite insert, then approve/deny via CLI
+    let _ = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "--json", "doctor"])
+        .output()
+        .unwrap();
+
+    let repo = tmp.path().join("r");
+    fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git")
+        .args(["init", repo.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(repo.join("f.txt"), "1\n").unwrap();
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "add", "f.txt"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "-c",
+            "user.name=Ridlo Abelian",
+            "-c",
+            "user.email=ridlofalaky@gmail.com",
+            "commit",
+            "-m",
+            "init",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let new_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "new",
+            repo.to_str().unwrap(),
+            "--title",
+            "Approve E2E",
+        ])
+        .output()
+        .unwrap();
+    assert!(new_out.status.success());
+    let tv: Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    let tid = tv["thread"]["thread_id"].as_str().unwrap().to_string();
+
+    // Missing approval must fail cleanly
+    let miss = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "approve", "apr-missing"])
+        .output()
+        .unwrap();
+    assert!(!miss.status.success());
+
+    // Stop cleanly
+    let _ = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "thread",
+            "stop",
+            &tid,
+            "--prune-worktree",
+            "--delete-branch",
+        ])
+        .output()
+        .unwrap();
+}

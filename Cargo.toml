@@ -5,8 +5,13 @@ members = [
     "crates/saif-bot-vault",
     "crates/saif-bot-git",
     "crates/saif-bot-runtime",
+    "crates/saif-bot-web",
+    "crates/saif-bot-tui",
     "crates/saif-bot-cli",
     "crates/saif-bot-conformance",
+]
+exclude = [
+    "crates/saif-bot-pwa",
 ]
 
 [workspace.package]
@@ -18,14 +23,20 @@ authors = ["Ridlo Abelian"]
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
 dotenvy = "0.15"
 flate2 = "1.0"
+futures-util = "0.3"
 hex = "0.4"
 portable-pty = "0.8"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28", "all-widgets", "macros", "underline-color"] }
 regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -35,8 +46,10 @@ tar = "0.4"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
 uuid = { version = "1.11", features = ["serde", "v4"] }
 
 # Keep disk footprint small (< 3 GiB) on constrained build hosts.

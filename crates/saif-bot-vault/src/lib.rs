@@ -9,7 +9,8 @@ pub mod secrets;
 
 pub use capsule::{validate_profile_id, CapsuleError, CapsuleLayout, CapsuleManager};
 pub use db::{
-    DiffAnnotationRecord, NewThreadRecord, NewTurnRecord, ThreadRecord, VaultError, VaultStore,
+    ApprovalRequestRecord, DiffAnnotationRecord, NewThreadRecord, NewTurnRecord,
+    PushSubscriptionRecord, ThreadRecord, VaultError, VaultStore,
 };
 pub use fallback::{CandidateProfile, FailureSignal, FallbackFsm, TransitionResult};
 pub use quota::{

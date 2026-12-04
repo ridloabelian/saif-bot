@@ -13,25 +13,30 @@
 
 ---
 
-## Current Status: Wave 2 (Multi-Harness Runtime, PTY Mux, Fallback Executor & `saif-bot-git`)
+## Current Status: Wave 3 (Embedded WASM PWA, Web Push VAPID, Telegram Approvals & `ratatui` TUI)
 
 | Crate | Scope | Status |
 |---|---|---|
-| `saif-bot-core` | WASM-compatible domain models, RPC contracts, config, VT100 `TerminalScreenBuffer`, secret & patch redaction | Wave 1–2 |
-| `saif-bot-vault` | Bundled SQLite WAL + FTS5 (`trigram`), thread & diff-annotation persistence, fail-closed `SecretScope`, `LoginProfile` capsules, `agy usage --json` parser, Fallback FSM | Wave 1–2 |
-| `saif-bot-git` | Isolated `git worktree` + `PortAllocator`, unified diff parser, `<diff_review>` annotation prompts, guarded commit/push, `< 50 MiB` secret-free migration patch bundles | Wave 2 |
-| `saif-bot-runtime` | `SaifGuard` RAM/MCP auditor, `AcpStdioAdapter` (`agy`/`saif-acp`), `ClaudeStreamAdapter`, `CodexExecAdapter`, `BROWSER=true` login guard, persistent `portable-pty` Unix socket mux, `InboxDetector`, `FallbackExecutor` | Wave 1–2 |
-| `saif-bot-cli` | Unified `saif-bot` binary (`doctor`, `guard`, `profile`, `thread`) | Wave 1–2 |
-| `saif-bot-conformance` | 5 golden `.jsonl` replay suites + Wave 2 live PTY/fallback/ACP/worktree E2E tests | Wave 1–2 |
+| `saif-bot-core` | WASM-compatible domain models, RPC contracts, config, VT100 `TerminalScreenBuffer`, secret & patch redaction | Wave 1–3 |
+| `saif-bot-vault` | Bundled SQLite WAL + FTS5 (`trigram`), thread, diff-annotation, approval & Web Push persistence, fail-closed `SecretScope`, `LoginProfile` capsules, `agy usage --json` parser, Fallback FSM | Wave 1–3 |
+| `saif-bot-git` | Isolated `git worktree` + `PortAllocator`, unified diff parser, `<diff_review>` annotation prompts, guarded commit/push, `< 50 MiB` secret-free migration patch bundles | Wave 2–3 |
+| `saif-bot-runtime` | `SaifGuard` RAM/MCP auditor, `AcpStdioAdapter` (`agy`/`saif-acp`), `ClaudeStreamAdapter`, `CodexExecAdapter`, `BROWSER=true` login guard, persistent `portable-pty` Unix socket mux, `InboxDetector`, `FallbackExecutor` | Wave 1–3 |
+| `saif-bot-pwa` | Pure-Rust `wasm32-unknown-unknown` mobile-first PWA state engine + linear-memory FFI (`saif_bot_pwa.wasm`) | Wave 3 |
+| `saif-bot-web` | `axum 0.8` REST/WS server embedding `saif_bot_pwa.wasm`, `ApprovalBroker`, RFC 8291/8292 `ring` VAPID Web Push, Telegram inline approval cards | Wave 3 |
+| `saif-bot-tui` | Native `ratatui 0.30` + `crossterm` SSH TUI (`Inbox`, `Chat/PTY` toggle, `Diff`, `Approvals`, 1-tap hot-swap) | Wave 3 |
+| `saif-bot-cli` | Unified `saif-bot` binary (`doctor`, `guard`, `profile`, `thread`, `daemon`, `tui`, `approve`, `deny`, `push`) | Wave 1–3 |
+| `saif-bot-conformance` | 5 golden `.jsonl` replay suites + Wave 2–3 live PTY/fallback/ACP/worktree/Web/VAPID/Telegram/TUI E2E tests | Wave 1–3 |
 
-Waves 3–5 add embedded `wasm32` PWA + Web Push VAPID, `ratatui` TUI, Telegram approval cards, and Tailscale Mesh `Move Thread`.
+Waves 4–5 add Tailscale Mesh RPC (`delegate_task` & atomic `Move Thread`), `systemd`/`launchd` service units, and final release hardening.
 
 ---
 
-## Quickstart (Wave 1–2)
+## Quickstart (Wave 1–3)
 
 ```bash
-# Build release binary
+# Build release binary (with embedded wasm32 PWA)
+cargo build --manifest-path crates/saif-bot-pwa/Cargo.toml --target wasm32-unknown-unknown --release
+cp crates/saif-bot-pwa/target/wasm32-unknown-unknown/release/saif_bot_pwa.wasm crates/saif-bot-web/assets/saif_bot_pwa.wasm
 cargo build --release --bin saif-bot
 
 # Inspect host readiness, binaries, RAM, and live MCP footprint
@@ -44,12 +49,11 @@ saif-bot profile add agy-01 --harness agy --label "Primary Pro"
 saif-bot profile login agy-01   # BROWSER=true headless OAuth capture
 saif-bot profile list
 
-# Create an isolated git worktree + port range and inspect/annotate diffs
-saif-bot thread new /path/to/repo --title "Implement Auth" --harness agy --profile agy-01
-saif-bot thread diff <thread-id>
-saif-bot thread annotate <thread-id> --file src/auth.rs --hunk "@@ -10,3 +10,4 @@" --new-line 12 --comment "Check bounds"
-saif-bot thread review-prompt <thread-id>
-saif-bot thread stop <thread-id> --prune-worktree --delete-branch
+# Generate VAPID keys, launch control plane daemon, or attach SSH TUI
+saif-bot push generate-vapid --subject mailto:admin@ridlo.id
+saif-bot daemon --bind 127.0.0.1:7421 --trust-tailscale-header
+saif-bot tui --ws-url ws://127.0.0.1:7421/ws
+saif-bot approve <approval-id>
 ```
 
 State is stored under `~/.saif-bot` (override via `SAIF_BOT_HOME` or `--home`).
