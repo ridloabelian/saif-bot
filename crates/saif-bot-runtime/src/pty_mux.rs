@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -87,7 +88,7 @@ pub enum PtyIpcServerMsg {
 }
 
 #[derive(Debug, Clone)]
-enum PtyEvent {
+pub enum PtyEvent {
     Chunk(Vec<u8>),
     Exited(Option<i32>),
 }
@@ -98,6 +99,7 @@ struct PtySharedState {
     scrollback_limit: usize,
     alive: bool,
     exit_code: Option<i32>,
+    last_output_at: Instant,
 }
 
 /// Daemon-owned persistent PTY session keeping child processes alive across client disconnects.
@@ -157,6 +159,7 @@ impl PtySupervisor {
             scrollback_limit,
             alive: true,
             exit_code: None,
+            last_output_at: Instant::now(),
         }));
         let child_arc = Arc::new(Mutex::new(child));
         let (tx, _) = broadcast::channel(512);
@@ -231,6 +234,25 @@ impl PtySupervisor {
         self.state.lock().map(|s| s.alive).unwrap_or(false)
     }
 
+    pub fn subscribe(&self) -> broadcast::Receiver<PtyEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn tail_line_and_idle_ms(&self) -> (String, u64) {
+        let Ok(st) = self.state.lock() else {
+            return (String::new(), 0);
+        };
+        let tail = st
+            .screen
+            .render_lines()
+            .into_iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default();
+        let idle_ms = u64::try_from(st.last_output_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (tail, idle_ms)
+    }
+
     pub fn kill(&self) -> Result<(), PtyError> {
         let mut child = self
             .child
@@ -257,6 +279,7 @@ fn spawn_reader_thread(
                     if let Ok(mut st) = state.lock() {
                         let text = String::from_utf8_lossy(&chunk);
                         st.screen.feed_text(&text);
+                        st.last_output_at = Instant::now();
                         for &b in &chunk {
                             if st.scrollback.len() >= st.scrollback_limit {
                                 st.scrollback.pop_front();
@@ -525,5 +548,42 @@ mod tests {
             text.contains("SECOND_LINE"),
             "missing SECOND_LINE in {text:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn supervisor_subscribe_streams_live_chunks_and_tracks_tail_idle() {
+        let tmp = TempDir::new().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/bin:/usr/bin".to_string());
+        let sup = PtySupervisor::spawn(PtySessionConfig {
+            thread_id: "thr-sub".into(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo LIVE_CHUNK_OK; sleep 0.2".into()],
+            cwd: tmp.path().to_path_buf(),
+            env,
+            cols: 80,
+            rows: 24,
+            scrollback_limit_bytes: 65536,
+        })
+        .unwrap();
+
+        let mut rx = sup.subscribe();
+        let mut saw_live = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv()).await {
+                Ok(Ok(PtyEvent::Chunk(bytes))) => {
+                    if String::from_utf8_lossy(&bytes).contains("LIVE_CHUNK_OK") {
+                        saw_live = true;
+                        break;
+                    }
+                }
+                Ok(Ok(PtyEvent::Exited(_))) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_live || sup.tail_line_and_idle_ms().0.contains("LIVE_CHUNK_OK"));
+        let (tail, _idle) = sup.tail_line_and_idle_ms();
+        assert!(tail.contains("LIVE_CHUNK_OK"));
     }
 }

@@ -10,6 +10,7 @@ saif-bot-core = { path = "../saif-bot-core" }
 saif-bot-vault = { path = "../saif-bot-vault" }
 saif-bot-git = { path = "../saif-bot-git" }
 saif-bot-runtime = { path = "../saif-bot-runtime" }
+saif-bot-mesh = { path = "../saif-bot-mesh" }
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true

@@ -630,3 +630,129 @@ fn service_render_systemd_launchd_and_tailscale_serve_plan_e2e() {
         serde_json::json!(["tailscale", "serve", "--bg", "http://127.0.0.1:7421"])
     );
 }
+
+#[test]
+fn thread_send_and_attach_validation_and_spawn_shell_e2e() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("saif-bot-home");
+    let repo = tmp.path().join("repo-cli");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert!(Command::new("git")
+        .args(["init", repo.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(repo.join("README.md"), "# cli\n").unwrap();
+    assert!(Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "add", "README.md"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "-c",
+            "user.name=Ridlo Abelian",
+            "-c",
+            "user.email=ridlofalaky@gmail.com",
+            "commit",
+            "-m",
+            "init",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let new_out = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+            "thread",
+            "new",
+            repo.to_str().unwrap(),
+            "--title",
+            "CLI Wave 6",
+        ])
+        .output()
+        .unwrap();
+    assert!(new_out.status.success());
+    let nv: Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    let tid = nv["thread"]["thread_id"].as_str().unwrap().to_string();
+
+    let send_help = Command::new(bin())
+        .args(["thread", "send", "--help"])
+        .output()
+        .unwrap();
+    assert!(send_help.status.success());
+    let help_txt = String::from_utf8_lossy(&send_help.stdout);
+    assert!(help_txt.contains("--include-annotations"));
+    assert!(help_txt.contains("--max-hops"));
+
+    let empty_send = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "thread", "send", &tid])
+        .output()
+        .unwrap();
+    assert!(!empty_send.status.success());
+
+    let bad_prof = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "thread",
+            "send",
+            &tid,
+            "--prompt",
+            "hi",
+            "--profile",
+            "nonexistent-prof",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_prof.status.success());
+
+    // Without --spawn-shell and without active socket, attach fails cleanly
+    let miss_attach = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "thread", "attach", &tid])
+        .output()
+        .unwrap();
+    assert!(!miss_attach.status.success());
+
+    // With --spawn-shell, attach starts a real PTY shell and streams stdout
+    let mut child = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "thread",
+            "attach",
+            &tid,
+            "--spawn-shell",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"echo CLI_ATTACH_WAVE6_OK\nexit\n");
+    }
+    let attach_out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&attach_out.stdout);
+    assert!(
+        attach_out.status.success(),
+        "attach stderr: {}",
+        String::from_utf8_lossy(&attach_out.stderr)
+    );
+    assert!(
+        stdout.contains("CLI_ATTACH_WAVE6_OK"),
+        "expected CLI_ATTACH_WAVE6_OK in {stdout:?}"
+    );
+}

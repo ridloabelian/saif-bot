@@ -670,6 +670,15 @@ impl VaultStore {
         Ok(())
     }
 
+    pub fn next_turn_seq(&self, thread_id: &str) -> Result<i64, VaultError> {
+        let next: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        Ok(next)
+    }
+
     pub fn create_thread(&self, t: NewThreadRecord<'_>) -> Result<(), VaultError> {
         self.conn.execute(
             "INSERT INTO threads (
@@ -2164,5 +2173,42 @@ mod tests {
         let parked = store.get_thread("thr-mig-src").unwrap().unwrap();
         assert_eq!(parked.migrated_to_node.as_deref(), Some("gmktec"));
         assert_eq!(parked.inbox_state, InboxState::Idle);
+    }
+
+    #[test]
+    fn next_turn_seq_starts_at_one_and_increments() {
+        let store = VaultStore::open_in_memory().unwrap();
+        seed_node_and_profile(&store, "agy-01");
+        store
+            .create_thread(NewThreadRecord {
+                thread_id: "thr-seq",
+                title: "Seq test",
+                repo_root: "/repo",
+                worktree_path: "/tmp/wt/thr-seq",
+                branch_name: "saif/seq",
+                base_commit_sha: "abc123",
+                allocated_port: Some(41000),
+                owner_node_id: "local",
+                active_profile_id: Some("agy-01"),
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Idle,
+                mode_preference: ThreadMode::Chat,
+                pty_socket_path: None,
+                created_at: 100,
+            })
+            .unwrap();
+        assert_eq!(store.next_turn_seq("thr-seq").unwrap(), 1);
+        store
+            .insert_turn_record(NewTurnRecord {
+                turn_id: "turn-s1",
+                thread_id: "thr-seq",
+                seq: 1,
+                profile_id: "agy-01",
+                harness: HarnessKind::Agy,
+                user_prompt: "first",
+                started_at: 101,
+            })
+            .unwrap();
+        assert_eq!(store.next_turn_seq("thr-seq").unwrap(), 2);
     }
 }

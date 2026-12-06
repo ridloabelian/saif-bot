@@ -125,6 +125,13 @@ pub enum WsServerEvent {
         summary: String,
         expires_at: i64,
     },
+    #[serde(rename = "approval.resolved")]
+    ApprovalResolved {
+        approval_id: String,
+        thread_id: String,
+        status: String,
+        detail: Option<String>,
+    },
     #[serde(rename = "guard.advisory")]
     GuardAdvisory {
         node_id: String,
@@ -160,5 +167,16 @@ mod tests {
         assert!(ev_raw.contains("\"type\":\"fallback.handoff\""));
         let ev_dec: WsServerEvent = serde_json::from_str(&ev_raw).unwrap();
         assert_eq!(ev_dec, ev);
+
+        let res_ev = WsServerEvent::ApprovalResolved {
+            approval_id: "apr-1".into(),
+            thread_id: "thr-1".into(),
+            status: "executed".into(),
+            detail: Some("pushed origin".into()),
+        };
+        let res_raw = serde_json::to_string(&res_ev).unwrap();
+        assert!(res_raw.contains("\"type\":\"approval.resolved\""));
+        let res_dec: WsServerEvent = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res_dec, res_ev);
     }
 }

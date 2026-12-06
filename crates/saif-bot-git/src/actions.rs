@@ -101,6 +101,56 @@ pub fn push_branch(worktree_path: &Path, remote: &str, branch: &str) -> Result<S
     run_git(worktree_path, &["push", "-u", remote, branch])
 }
 
+/// Create a GitHub Pull Request via `gh pr create` under strict headless browser guards.
+pub fn create_pull_request(
+    worktree_path: &Path,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, GitError> {
+    if branch.trim().is_empty() || branch.starts_with('-') {
+        return Err(GitError::CommandFailed {
+            cmd: "gh pr create".into(),
+            stderr: "invalid branch name".into(),
+        });
+    }
+    if title.trim().is_empty() {
+        return Err(GitError::CommandFailed {
+            cmd: "gh pr create".into(),
+            stderr: "PR title cannot be empty".into(),
+        });
+    }
+
+    let out = Command::new("gh")
+        .current_dir(worktree_path)
+        .env("BROWSER", "/bin/true")
+        .env("GH_BROWSER", "/bin/true")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env_remove("DISPLAY")
+        .args([
+            "pr",
+            "create",
+            "--head",
+            branch.trim(),
+            "--title",
+            title.trim(),
+            "--body",
+            body,
+        ])
+        .output()
+        .map_err(|source| GitError::Io {
+            path: worktree_path.to_path_buf(),
+            source,
+        })?;
+    if !out.status.success() {
+        return Err(GitError::CommandFailed {
+            cmd: "gh pr create".into(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +186,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sha.len(), 40);
+
+        let bad_branch = create_pull_request(&repo, "-bad", "Title", "Body").unwrap_err();
+        assert!(matches!(bad_branch, GitError::CommandFailed { .. }));
+        let empty_title = create_pull_request(&repo, "saif/demo", "   ", "Body").unwrap_err();
+        assert!(matches!(empty_title, GitError::CommandFailed { .. }));
     }
 }

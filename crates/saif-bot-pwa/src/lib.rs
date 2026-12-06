@@ -54,6 +54,7 @@ pub struct PwaUiState {
     pub handoff_banner: Option<String>,
     pub guard_banner: Option<String>,
     pub terminal: TerminalScreenBuffer,
+    pub terminals: BTreeMap<String, TerminalScreenBuffer>,
 }
 
 impl Default for PwaUiState {
@@ -68,6 +69,7 @@ impl Default for PwaUiState {
             handoff_banner: None,
             guard_banner: None,
             terminal: TerminalScreenBuffer::new(80, 24),
+            terminals: BTreeMap::new(),
         }
     }
 }
@@ -86,7 +88,9 @@ impl PwaUiState {
             WsServerEvent::InboxSnapshot { mut threads } => {
                 sort_threads_by_attention(&mut threads);
                 if self.selected_thread_id.is_none() {
-                    self.selected_thread_id = threads.first().map(|t| t.thread_id.clone());
+                    if let Some(first) = threads.first() {
+                        self.select_thread(&first.thread_id);
+                    }
                 }
                 self.threads = threads;
             }
@@ -104,30 +108,35 @@ impl PwaUiState {
                 rows,
                 scrollback_b64,
             } => {
-                if self.selected_thread_id.as_deref() == Some(&thread_id)
-                    || self.selected_thread_id.is_none()
-                {
-                    self.selected_thread_id = Some(thread_id);
-                    self.terminal = TerminalScreenBuffer::new(cols, rows);
-                    if let Ok(bytes) = BASE64.decode(scrollback_b64.as_bytes()) {
-                        let text = String::from_utf8_lossy(&bytes);
-                        self.terminal.feed_text(&text);
-                    }
+                let mut buf = TerminalScreenBuffer::new(cols, rows);
+                if let Ok(bytes) = BASE64.decode(scrollback_b64.as_bytes()) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    buf.feed_text(&text);
                 }
+                if self.selected_thread_id.is_none() {
+                    self.selected_thread_id = Some(thread_id.clone());
+                }
+                if self.selected_thread_id.as_deref() == Some(&thread_id) {
+                    self.terminal = buf.clone();
+                }
+                self.terminals.insert(thread_id, buf);
             }
             WsServerEvent::PtyChunk {
                 thread_id,
                 bytes_b64,
             } => {
-                if self.selected_thread_id.as_deref() == Some(&thread_id)
-                    || self.selected_thread_id.is_none()
-                {
-                    if self.selected_thread_id.is_none() {
-                        self.selected_thread_id = Some(thread_id);
-                    }
-                    if let Ok(bytes) = BASE64.decode(bytes_b64.as_bytes()) {
-                        let text = String::from_utf8_lossy(&bytes);
-                        self.terminal.feed_text(&text);
+                if self.selected_thread_id.is_none() {
+                    self.selected_thread_id = Some(thread_id.clone());
+                }
+                if let Ok(bytes) = BASE64.decode(bytes_b64.as_bytes()) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let buf = self
+                        .terminals
+                        .entry(thread_id.clone())
+                        .or_insert_with(|| TerminalScreenBuffer::new(80, 24));
+                    buf.feed_text(&text);
+                    if self.selected_thread_id.as_deref() == Some(&thread_id) {
+                        self.terminal = buf.clone();
                     }
                 }
             }
@@ -164,6 +173,23 @@ impl PwaUiState {
                     });
                 }
             }
+            WsServerEvent::ApprovalResolved {
+                approval_id,
+                thread_id,
+                status,
+                detail,
+            } => {
+                self.pending_approvals
+                    .retain(|a| a.approval_id != approval_id);
+                let banner = match &detail {
+                    Some(msg) => format!("Approval {approval_id} ({status}): {msg}"),
+                    None => format!("Approval {approval_id} -> {status}"),
+                };
+                self.handoff_banner = Some(banner.clone());
+                if detail.is_some() {
+                    self.push_raw_transcript(&thread_id, "approval", banner, false);
+                }
+            }
             WsServerEvent::GuardAdvisory {
                 node_id,
                 mem_available_mb,
@@ -177,13 +203,31 @@ impl PwaUiState {
         }
     }
 
+    pub fn select_thread(&mut self, thread_id: &str) {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.selected_thread_id = Some(trimmed.to_string());
+        self.terminal =
+            self.terminals.get(trimmed).cloned().unwrap_or_else(|| {
+                TerminalScreenBuffer::new(self.terminal.cols, self.terminal.rows)
+            });
+    }
+
     pub fn feed_pty(&mut self, text: &str) -> Vec<String> {
         self.terminal.feed_text(text);
+        if let Some(tid) = &self.selected_thread_id {
+            self.terminals.insert(tid.clone(), self.terminal.clone());
+        }
         self.terminal.render_lines()
     }
 
     pub fn resize_terminal(&mut self, cols: u16, rows: u16) -> String {
         self.terminal.resize(cols, rows);
+        if let Some(tid) = &self.selected_thread_id {
+            self.terminals.insert(tid.clone(), self.terminal.clone());
+        }
         format_resize_frame(cols, rows)
     }
 
@@ -395,6 +439,25 @@ pub extern "C" fn saif_pwa_resize(cols: u16, rows: u16) -> usize {
     rt.last_output.len()
 }
 
+/// # Safety
+/// `ptr` must point to `len` readable bytes in WASM linear memory.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub unsafe extern "C" fn saif_pwa_select_thread(ptr: *const u8, len: usize) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees valid `[ptr .. ptr + len]` linear memory slice.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let tid = String::from_utf8_lossy(slice);
+    let Ok(mut rt) = runtime_cell().lock() else {
+        return 0;
+    };
+    rt.ui.select_thread(&tid);
+    rt.last_output = rt.ui.render_state_json().into_bytes();
+    rt.last_output.len()
+}
+
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn saif_pwa_render_state() -> usize {
@@ -486,5 +549,48 @@ mod tests {
         assert_eq!(ui.active_tab, PwaTab::Terminal);
         assert_eq!(ui.resize_terminal(100, 30), "\x1b[RESIZE:100;30]");
         assert!(ui.render_state_json().contains("t-need"));
+    }
+
+    #[test]
+    fn isolates_pty_buffers_per_thread_and_clears_resolved_approvals() {
+        let mut ui = PwaUiState::default();
+        ui.apply_event(WsServerEvent::InboxSnapshot {
+            threads: vec![
+                mk_thread("t-one", InboxState::Working, 200),
+                mk_thread("t-two", InboxState::Idle, 100),
+            ],
+        });
+        assert_eq!(ui.selected_thread_id.as_deref(), Some("t-one"));
+
+        ui.apply_event(WsServerEvent::PtyChunk {
+            thread_id: "t-one".into(),
+            bytes_b64: BASE64.encode(b"ONE_OUTPUT\r\n"),
+        });
+        ui.apply_event(WsServerEvent::PtyChunk {
+            thread_id: "t-two".into(),
+            bytes_b64: BASE64.encode(b"TWO_OUTPUT\r\n"),
+        });
+        assert_eq!(ui.terminal.render_lines()[0], "ONE_OUTPUT");
+
+        ui.select_thread("t-two");
+        assert_eq!(ui.selected_thread_id.as_deref(), Some("t-two"));
+        assert_eq!(ui.terminal.render_lines()[0], "TWO_OUTPUT");
+
+        ui.apply_event(WsServerEvent::ApprovalRequired {
+            approval_id: "apr-1".into(),
+            thread_id: "t-two".into(),
+            kind: ApprovalKind::GitPush,
+            summary: "Push".into(),
+            expires_at: 9999,
+        });
+        assert_eq!(ui.pending_approvals.len(), 1);
+        ui.apply_event(WsServerEvent::ApprovalResolved {
+            approval_id: "apr-1".into(),
+            thread_id: "t-two".into(),
+            status: "executed".into(),
+            detail: Some("Pushed branch".into()),
+        });
+        assert!(ui.pending_approvals.is_empty());
+        assert_eq!(ui.transcripts["t-two"][0].kind, "approval");
     }
 }

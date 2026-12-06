@@ -7,7 +7,7 @@ pub mod error;
 pub mod patch_bundle;
 pub mod worktree;
 
-pub use actions::{push_branch, stage_and_commit};
+pub use actions::{create_pull_request, push_branch, stage_and_commit};
 pub use diff::{
     collect_worktree_diff, format_diff_review_prompt, parse_unified_diff, DiffFile, DiffHunk,
     DiffLine, DiffLineKind, UnifiedDiff,

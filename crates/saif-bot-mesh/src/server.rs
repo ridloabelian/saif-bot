@@ -13,19 +13,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use saif_bot_core::rpc::TurnDeltaKind;
 use saif_bot_core::{
-    atomic_write_bytes, HarnessKind, InboxState, NodeSnapshot, NodeStatus, SaifBotConfig,
-    ThreadMode,
+    atomic_write_bytes, redact_sensitive_text, HarnessKind, InboxState, NodeSnapshot, NodeStatus,
+    SaifBotConfig, ThreadMode, WsServerEvent,
 };
 use saif_bot_git::{
     ensure_commit_available, verify_and_apply_patch_bundle_with_snapshot, WorktreeManager,
     MAX_MIGRATION_BUNDLE_BYTES,
 };
 use saif_bot_runtime::{
-    read_host_memory, run_mcp_audit_optional, AdmissionDecision, HostMemorySnapshot, SaifGuard,
+    read_host_memory, run_mcp_audit_optional, AdapterError, AdapterEvent, AdapterFactory,
+    AdmissionDecision, DefaultAdapterFactory, FallbackExecutor, FallbackHandoffEvent,
+    FallbackRunError, HostMemorySnapshot, SaifGuard,
 };
 use saif_bot_vault::{
-    DiffAnnotationRecord, NewThreadRecord, NewTurnRecord, ThreadMigrationRecord, VaultStore,
+    CandidateProfile, DiffAnnotationRecord, FallbackFsm, NewThreadRecord, NewTurnRecord,
+    SecretScope, ThreadMigrationRecord, VaultStore,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -34,6 +38,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -89,6 +94,8 @@ pub struct MeshState {
     pub store: Arc<Mutex<VaultStore>>,
     pub replay_cache: Arc<NonceReplayCache>,
     pub staged_migrations: Arc<Mutex<HashMap<String, StagedMigration>>>,
+    pub adapter_factory: Arc<dyn AdapterFactory>,
+    pub events_tx: Option<broadcast::Sender<WsServerEvent>>,
 }
 
 impl MeshState {
@@ -105,7 +112,19 @@ impl MeshState {
             store,
             replay_cache: Arc::new(NonceReplayCache::new()),
             staged_migrations: Arc::new(Mutex::new(HashMap::new())),
+            adapter_factory: Arc::new(DefaultAdapterFactory),
+            events_tx: None,
         }
+    }
+
+    pub fn with_adapter_factory(mut self, factory: Arc<dyn AdapterFactory>) -> Self {
+        self.adapter_factory = factory;
+        self
+    }
+
+    pub fn with_events_tx(mut self, tx: broadcast::Sender<WsServerEvent>) -> Self {
+        self.events_tx = Some(tx);
+        self
     }
 }
 
@@ -408,7 +427,7 @@ async fn handle_delegate(
     let wt_str = lease.worktree_path.to_string_lossy().into_owned();
     let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..12]);
 
-    {
+    let exec_plan = {
         let g = state.store.lock().expect("vault mutex");
         let active = active_session_count(&g).unwrap_or(0);
         if let Err(e) = ensure_self_node_row(&g, &state.mesh_config, &mem, active) {
@@ -426,6 +445,47 @@ async fn handle_delegate(
             .as_deref()
             .filter(|pid| g.get_profile(pid).ok().flatten().is_some());
 
+        let profiles = g.list_profiles().unwrap_or_default();
+        let preferred_match = req
+            .profile_id
+            .as_deref()
+            .and_then(|pid| {
+                profiles.iter().find(|p| {
+                    p.profile_id == pid
+                        && p.state.is_routable()
+                        && p.active_leases < p.max_concurrent
+                        && p.cooldown_until.map(|u| u <= now).unwrap_or(true)
+                })
+            })
+            .map(|p| p.profile_id.clone());
+
+        let harness_match = preferred_match.or_else(|| {
+            profiles
+                .iter()
+                .find(|p| {
+                    p.harness == req.harness
+                        && p.state.is_routable()
+                        && p.active_leases < p.max_concurrent
+                        && p.cooldown_until.map(|u| u <= now).unwrap_or(true)
+                })
+                .map(|p| p.profile_id.clone())
+        });
+
+        let any_routable = harness_match.or_else(|| {
+            let candidates: Vec<CandidateProfile> = profiles
+                .iter()
+                .cloned()
+                .map(|record| CandidateProfile {
+                    record,
+                    min_quota_fraction: None,
+                })
+                .collect();
+            FallbackFsm::select_next(&candidates, None, &state.config.fallback, now)
+                .map(|c| c.record.profile_id.clone())
+        });
+
+        let initial_profile = valid_profile.or(any_routable.as_deref());
+
         if let Err(e) = g.create_thread(NewThreadRecord {
             thread_id: &thread_id,
             title: &req.title,
@@ -435,7 +495,7 @@ async fn handle_delegate(
             base_commit_sha: &lease.base_commit_sha,
             allocated_port: Some(lease.port_base),
             owner_node_id: &state.mesh_config.node_id,
-            active_profile_id: valid_profile,
+            active_profile_id: initial_profile,
             harness: req.harness,
             inbox_state: InboxState::Working,
             mode_preference: ThreadMode::Chat,
@@ -451,18 +511,145 @@ async fn handle_delegate(
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
 
-        let profile_label = valid_profile.unwrap_or("delegated");
-        if let Err(e) = g.insert_turn_record(NewTurnRecord {
-            turn_id: &turn_id,
-            thread_id: &thread_id,
-            seq: 1,
-            profile_id: profile_label,
-            harness: req.harness,
-            user_prompt: &req.prompt,
-            started_at: now,
-        }) {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        if any_routable.is_none() {
+            let profile_label = valid_profile.unwrap_or("delegated");
+            if let Err(e) = g.insert_turn_record(NewTurnRecord {
+                turn_id: &turn_id,
+                thread_id: &thread_id,
+                seq: 1,
+                profile_id: profile_label,
+                harness: req.harness,
+                user_prompt: &req.prompt,
+                started_at: now,
+            }) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+            None
+        } else {
+            any_routable.map(|pref| {
+                (
+                    thread_id.clone(),
+                    pref,
+                    req.prompt.clone(),
+                    lease.worktree_path.clone(),
+                )
+            })
         }
+    };
+
+    if let Some((exec_tid, pref_pid, exec_prompt, exec_cwd)) = exec_plan {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let scope = SecretScope::load_from_home(&state_bg.saif_bot_home, false, true);
+            let (ad_tx, mut ad_rx) = mpsc::unbounded_channel::<AdapterEvent>();
+            let (ho_tx, mut ho_rx) = mpsc::unbounded_channel::<FallbackHandoffEvent>();
+
+            let ev_ad = state_bg.events_tx.clone();
+            let tid_ad = exec_tid.clone();
+            let ad_fwd = tokio::spawn(async move {
+                while let Some(ev) = ad_rx.recv().await {
+                    let Some(tx) = &ev_ad else {
+                        continue;
+                    };
+                    let delta = match ev {
+                        AdapterEvent::TextDelta(t) => Some((TurnDeltaKind::Text, t)),
+                        AdapterEvent::ThinkingDelta(t) => Some((TurnDeltaKind::Thinking, t)),
+                        AdapterEvent::ToolStart { name, raw_input } => {
+                            Some((TurnDeltaKind::ToolCall, format!("{name}: {raw_input}")))
+                        }
+                        AdapterEvent::ToolComplete {
+                            name,
+                            output_preview,
+                            ok,
+                        } => Some((
+                            TurnDeltaKind::ToolResult,
+                            format!(
+                                "{name} ({}): {output_preview}",
+                                if ok { "ok" } else { "err" }
+                            ),
+                        )),
+                        AdapterEvent::SessionReady { .. } | AdapterEvent::Completed { .. } => None,
+                    };
+                    if let Some((kind, payload)) = delta {
+                        let _ = tx.send(WsServerEvent::TurnDelta {
+                            thread_id: tid_ad.clone(),
+                            turn_id: "delegated-seq-1".to_string(),
+                            kind,
+                            payload: redact_sensitive_text(&payload),
+                        });
+                    }
+                }
+            });
+
+            let ev_ho = state_bg.events_tx.clone();
+            let ho_fwd = tokio::spawn(async move {
+                while let Some(ho) = ho_rx.recv().await {
+                    if let Some(tx) = &ev_ho {
+                        let _ = tx.send(WsServerEvent::FallbackHandoff {
+                            thread_id: ho.thread_id,
+                            from_profile: ho.from_profile,
+                            to_profile: ho.to_profile,
+                            reason: ho.reason,
+                            cooldown_until: ho.cooldown_until,
+                        });
+                    }
+                }
+            });
+
+            let exec = FallbackExecutor {
+                store: Arc::clone(&state_bg.store),
+                policy: &state_bg.config.fallback,
+                factory: state_bg.adapter_factory.as_ref(),
+                saif_bot_home: &state_bg.saif_bot_home,
+                scope: &scope,
+            };
+
+            let res = exec
+                .execute_turn(
+                    &exec_tid,
+                    1,
+                    Some(&pref_pid),
+                    None,
+                    &exec_prompt,
+                    &exec_cwd,
+                    4,
+                    ad_tx,
+                    Some(ho_tx),
+                    CancellationToken::new(),
+                )
+                .await;
+
+            let _ = ad_fwd.await;
+            let _ = ho_fwd.await;
+
+            if let Err(err) = res {
+                if !matches!(err, FallbackRunError::Adapter(AdapterError::Cancelled)) {
+                    if let Ok(g) = state_bg.store.lock() {
+                        let _ = g.update_thread_state(
+                            &exec_tid,
+                            InboxState::NeedsYou,
+                            None,
+                            None,
+                            None,
+                            Utc::now().timestamp(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(tx) = &state_bg.events_tx {
+                let threads: Vec<_> = state_bg
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.list_threads().ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.to_summary())
+                    .collect();
+                let _ = tx.send(WsServerEvent::InboxSnapshot { threads });
+            }
+        });
     }
 
     (

@@ -206,7 +206,7 @@ impl<'a> FallbackExecutor<'a> {
                 checkpoint.build_continuation_prompt()
             };
 
-            {
+            let allocated_port = {
                 let guard = self.store.lock().expect("vault mutex");
                 if !guard.try_acquire_lease(&active_profile.profile_id, now)? {
                     attempted.insert(active_profile.profile_id.clone());
@@ -223,6 +223,7 @@ impl<'a> FallbackExecutor<'a> {
                         return Err(FallbackRunError::NoEligibleProfile);
                     }
                 }
+                let allocated_port = guard.get_thread(thread_id)?.and_then(|t| t.allocated_port);
                 guard.insert_turn_record(NewTurnRecord {
                     turn_id: &turn_id,
                     thread_id,
@@ -247,36 +248,90 @@ impl<'a> FallbackExecutor<'a> {
                     None,
                     now,
                 )?;
-            }
+                allocated_port
+            };
 
             let adapter = self
                 .factory
                 .build(&active_profile, self.saif_bot_home, self.scope)?;
+
+            let mut extra_env = std::collections::BTreeMap::new();
+            if let Some(port) = allocated_port {
+                extra_env.insert("SAIF_PORT_BASE".to_string(), port.to_string());
+                extra_env.insert("PORT".to_string(), port.to_string());
+                extra_env.insert("SAIF_THREAD_ID".to_string(), thread_id.to_string());
+            }
 
             let req = TurnRequest {
                 thread_id: thread_id.to_string(),
                 external_session_id: current_external_sid.clone(),
                 prompt: turn_prompt,
                 cwd: cwd.to_path_buf(),
-                extra_env: Default::default(),
+                extra_env,
             };
 
             let (local_tx, mut local_rx) = mpsc::unbounded_channel();
             let fwd_tx = adapter_events.clone();
-            let res = adapter.run_turn(&req, local_tx, cancel.clone()).await;
-
-            // Drain emitted events into checkpoint & downstream subscriber.
-            while let Ok(ev) = local_rx.try_recv() {
-                match &ev {
-                    AdapterEvent::TextDelta(t) => checkpoint.partial_text.push_str(t),
-                    AdapterEvent::ToolComplete { name, ok, .. } => {
-                        checkpoint
-                            .completed_tools
-                            .push(format!("{name}: {}", if *ok { "ok" } else { "failed" }));
+            let fwd_store = Arc::clone(&self.store);
+            let fwd_turn_id = turn_id.clone();
+            let fwd_thread_id = thread_id.to_string();
+            let forwarder = tokio::spawn(async move {
+                let mut partial_text = String::new();
+                let mut completed_tools = Vec::new();
+                while let Some(ev) = local_rx.recv().await {
+                    let ts = Utc::now().timestamp();
+                    let persist: Option<(&str, String)> = match &ev {
+                        AdapterEvent::TextDelta(t) => {
+                            partial_text.push_str(t);
+                            Some(("text_delta", serde_json::json!({ "text": t }).to_string()))
+                        }
+                        AdapterEvent::ThinkingDelta(t) => Some((
+                            "thinking_delta",
+                            serde_json::json!({ "text": t }).to_string(),
+                        )),
+                        AdapterEvent::ToolStart { name, raw_input } => Some((
+                            "tool_call",
+                            serde_json::json!({ "name": name, "input": raw_input }).to_string(),
+                        )),
+                        AdapterEvent::ToolComplete {
+                            name,
+                            output_preview,
+                            ok,
+                        } => {
+                            completed_tools
+                                .push(format!("{name}: {}", if *ok { "ok" } else { "failed" }));
+                            Some((
+                                "tool_result",
+                                serde_json::json!({
+                                    "name": name,
+                                    "output": output_preview,
+                                    "ok": ok
+                                })
+                                .to_string(),
+                            ))
+                        }
+                        AdapterEvent::SessionReady { .. } | AdapterEvent::Completed { .. } => None,
+                    };
+                    if let Some((kind, payload)) = persist {
+                        if let Ok(guard) = fwd_store.lock() {
+                            let _ = guard.append_turn_event(
+                                &fwd_turn_id,
+                                &fwd_thread_id,
+                                kind,
+                                &payload,
+                                ts,
+                            );
+                        }
                     }
-                    _ => {}
+                    let _ = fwd_tx.send(ev);
                 }
-                let _ = fwd_tx.send(ev);
+                (partial_text, completed_tools)
+            });
+
+            let res = adapter.run_turn(&req, local_tx, cancel.clone()).await;
+            if let Ok((partial_text, completed_tools)) = forwarder.await {
+                checkpoint.partial_text.push_str(&partial_text);
+                checkpoint.completed_tools.extend(completed_tools);
             }
 
             let finish_ts = Utc::now().timestamp();

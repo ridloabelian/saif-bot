@@ -2223,8 +2223,10 @@ name = "saif-bot-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
+ "crossterm 0.28.1",
  "saif-bot-core",
  "saif-bot-git",
  "saif-bot-mesh",
@@ -2356,6 +2358,7 @@ dependencies = [
 name = "saif-bot-tui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crossterm 0.28.1",
  "futures-util",
  "ratatui",
@@ -2394,6 +2397,7 @@ dependencies = [
  "ring",
  "saif-bot-core",
  "saif-bot-git",
+ "saif-bot-mesh",
  "saif-bot-runtime",
  "saif-bot-vault",
  "serde",

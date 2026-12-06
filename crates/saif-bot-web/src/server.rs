@@ -1,5 +1,11 @@
 use crate::approval::{ApprovalBroker, ApprovalError};
 use crate::assets::{DASHBOARD_CSP, INDEX_HTML, MANIFEST_JSON, PWA_WASM_BYTES, SERVICE_WORKER_JS};
+use crate::runtime::{
+    broadcast_inbox_snapshot, cancel_thread_turn, create_managed_thread,
+    dispatch_outbound_notifications, ensure_thread_pty, handle_pty_input, handle_pty_resize,
+    list_alive_pty_snapshots, pty_snapshot_for_thread, spawn_post_approval_executor,
+    start_thread_turn, MeshRuntimeCreds, RuntimeRegistry,
+};
 use crate::telegram::{TelegramApprovalAdapter, TelegramConfig};
 use crate::vapid::{VapidKeys, VapidPushClient};
 use axum::extract::ws::{Message, WebSocket};
@@ -12,11 +18,13 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use ring::digest::{digest, SHA256};
 use saif_bot_core::{
-    ApprovalDecision, ApprovalKind, DiffAnnotationPayload, GitActionKind, HarnessKind,
-    SaifBotConfig, WsClientFrame, WsServerEvent,
+    redact_sensitive_text, ApprovalDecision, ApprovalKind, DiffAnnotationPayload, GitActionKind,
+    HarnessKind, SaifBotConfig, WsClientFrame, WsServerEvent,
 };
 use saif_bot_git::{collect_worktree_diff, format_diff_review_prompt, stage_and_commit};
-use saif_bot_runtime::{read_host_memory, run_mcp_audit_optional, SaifGuard};
+use saif_bot_runtime::{
+    read_host_memory, run_mcp_audit_optional, AdapterFactory, HostMemorySnapshot, SaifGuard,
+};
 use saif_bot_vault::{DiffAnnotationRecord, PushSubscriptionRecord, VaultStore};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,6 +58,7 @@ pub struct WebConfig {
     pub allow_non_loopback: bool,
     pub vapid_keys: Option<VapidKeys>,
     pub telegram: Option<TelegramConfig>,
+    pub memory_override_for_tests: Option<HostMemorySnapshot>,
 }
 
 impl Default for WebConfig {
@@ -61,6 +70,7 @@ impl Default for WebConfig {
             allow_non_loopback: false,
             vapid_keys: None,
             telegram: None,
+            memory_override_for_tests: None,
         }
     }
 }
@@ -75,6 +85,7 @@ pub struct WebState {
     pub events_tx: broadcast::Sender<WsServerEvent>,
     pub push_client: Option<VapidPushClient>,
     pub telegram_adapter: Option<TelegramApprovalAdapter>,
+    pub runtime: Arc<RuntimeRegistry>,
 }
 
 impl WebState {
@@ -103,7 +114,18 @@ impl WebState {
             events_tx,
             push_client,
             telegram_adapter,
+            runtime: Arc::new(RuntimeRegistry::new()),
         }
+    }
+
+    pub fn with_adapter_factory(self, factory: Arc<dyn AdapterFactory>) -> Self {
+        self.runtime.set_adapter_factory(factory);
+        self
+    }
+
+    pub fn with_mesh_credentials(self, creds: MeshRuntimeCreds) -> Self {
+        self.runtime.set_mesh_credentials(creds);
+        self
     }
 }
 
@@ -143,6 +165,56 @@ struct PushSubscribePayload {
 #[derive(Debug, Deserialize)]
 struct MoveRequestPayload {
     target_node_id: String,
+    #[serde(default)]
+    remote_repo: Option<String>,
+    #[serde(default)]
+    target_addr: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThreadPayload {
+    repo_root: String,
+    title: String,
+    harness: HarnessKind,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendTurnPayload {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    annotations: Vec<DiffAnnotationPayload>,
+    #[serde(default)]
+    include_draft_annotations: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadGitActionPayload {
+    action: GitActionKind,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyStartPayload {
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
 }
 
 /// Build the Axum router serving PWA assets, REST APIs, `/ws`, Web Push, and Telegram webhooks.
@@ -155,7 +227,15 @@ pub fn build_router(state: WebState) -> Router {
         .route("/healthz", get(get_healthz))
         .route("/ws", get(ws_upgrade))
         .route("/api/status", get(api_status))
-        .route("/api/threads", get(api_threads))
+        .route("/api/threads", get(api_threads).post(api_create_thread))
+        .route(
+            "/api/threads/{id}/turns",
+            get(api_thread_turns).post(api_send_turn),
+        )
+        .route("/api/threads/{id}/cancel", post(api_cancel_turn))
+        .route("/api/threads/{id}/git", post(api_thread_git_action))
+        .route("/api/threads/{id}/pty/start", post(api_pty_start))
+        .route("/api/threads/{id}/pty/snapshot", get(api_pty_snapshot))
         .route("/api/threads/{id}/diff", get(api_thread_diff))
         .route(
             "/api/threads/{id}/annotations",
@@ -349,6 +429,179 @@ async fn api_threads(
     }
 }
 
+async fn api_create_thread(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<CreateThreadPayload>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    match create_managed_thread(
+        &state,
+        &body.repo_root,
+        &body.title,
+        body.harness,
+        body.profile_id.as_deref(),
+        body.node_id.as_deref(),
+    )
+    .await
+    {
+        Ok(thread) => (StatusCode::CREATED, Json(thread)).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn api_thread_turns(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    let g = state.store.lock().expect("vault mutex");
+    match g.get_thread(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "thread not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+    match (
+        g.list_turns_for_thread(&id),
+        g.list_turn_events_for_thread(&id),
+    ) {
+        (Ok(turns), Ok(events)) => {
+            Json(json!({ "turns": turns, "events": events })).into_response()
+        }
+        (Err(e), _) | (_, Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_send_turn(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SendTurnPayload>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    match start_thread_turn(
+        &state,
+        &id,
+        &body.prompt,
+        body.annotations,
+        body.include_draft_annotations,
+    )
+    .await
+    {
+        Ok(seq) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "thread_id": id, "seq": seq })),
+        )
+            .into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn api_cancel_turn(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    let cancelled = cancel_thread_turn(&state, &id);
+    Json(json!({ "thread_id": id, "cancelled": cancelled })).into_response()
+}
+
+async fn api_thread_git_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ThreadGitActionPayload>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    match execute_git_action_request(
+        &state,
+        &id,
+        body.action,
+        body.message,
+        body.remote,
+        body.title,
+        body.body,
+    )
+    .await
+    {
+        Ok((code, val)) => (code, Json(val)).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn api_pty_start(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+    body_opt: Option<Json<PtyStartPayload>>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    let payload = body_opt.map(|j| j.0);
+    let (cols, rows, program, args) = match payload {
+        Some(p) => (p.cols, p.rows, p.program, p.args),
+        None => (None, None, None, None),
+    };
+    match ensure_thread_pty(&state, &id, cols, rows, program, args) {
+        Ok(snap) => Json(snap).into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn api_pty_snapshot(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !is_authorized(&state, &headers, Some(&q)) {
+        return unauthorized();
+    }
+    match pty_snapshot_for_thread(&state, &id) {
+        Some(snap) => Json(snap).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no active PTY for thread '{id}'") })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_profiles(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -397,7 +650,13 @@ async fn api_request_thread_move(
     if !is_authorized(&state, &headers, Some(&q)) {
         return unauthorized();
     }
-    match request_thread_move(&state, &id, &body.target_node_id) {
+    match request_thread_move(
+        &state,
+        &id,
+        &body.target_node_id,
+        body.remote_repo.as_deref(),
+        body.target_addr.as_deref(),
+    ) {
         Ok(rec) => (StatusCode::ACCEPTED, Json(rec)).into_response(),
         Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
@@ -407,6 +666,8 @@ fn request_thread_move(
     state: &WebState,
     thread_id: &str,
     target_node_id: &str,
+    remote_repo: Option<&str>,
+    target_addr: Option<&str>,
 ) -> Result<saif_bot_vault::ApprovalRequestRecord, (StatusCode, String)> {
     let clean_target = target_node_id.trim();
     if clean_target.is_empty() {
@@ -439,12 +700,22 @@ fn request_thread_move(
     let payload = json!({
         "from_node_id": thread.owner_node_id,
         "target_node_id": clean_target,
+        "remote_repo": remote_repo,
+        "target_addr": target_addr,
     })
     .to_string();
-    let (rec, _rx) = state
+    let (rec, rx) = state
         .broker
         .request_approval(thread_id, ApprovalKind::MoveThread, &summary, &payload, 600)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    spawn_post_approval_executor(state.clone(), rec.clone(), rx);
+    dispatch_outbound_notifications(
+        state.clone(),
+        "Approval Required: Move Thread".to_string(),
+        rec.summary.clone(),
+        thread_id.to_string(),
+        Some(rec.clone()),
+    );
     Ok(rec)
 }
 
@@ -587,50 +858,60 @@ fn perform_profile_swap(
     thread_id: &str,
     target_profile_id: &str,
 ) -> Result<WsServerEvent, (StatusCode, String)> {
+    let _ = cancel_thread_turn(state, thread_id);
     let now = Utc::now().timestamp();
-    let g = state.store.lock().expect("vault mutex");
-    let thread = g
-        .get_thread(thread_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("thread '{thread_id}' not found"),
-            )
-        })?;
-    let target = g
-        .get_profile(target_profile_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("profile '{target_profile_id}' not found"),
-            )
-        })?;
+    let ev = {
+        let g = state.store.lock().expect("vault mutex");
+        let thread = g
+            .get_thread(thread_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("thread '{thread_id}' not found"),
+                )
+            })?;
+        let target = g
+            .get_profile(target_profile_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("profile '{target_profile_id}' not found"),
+                )
+            })?;
 
-    if !target.state.is_routable() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "target profile '{}' is in state '{}'",
-                target.profile_id, target.state
-            ),
-        ));
-    }
-    let from_profile = thread
-        .active_profile_id
-        .unwrap_or_else(|| "none".to_string());
-    g.update_thread_harness_and_profile(thread_id, target.harness, &target.profile_id, None, now)
+        if !target.state.is_routable() {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "target profile '{}' is in state '{}'",
+                    target.profile_id, target.state
+                ),
+            ));
+        }
+        let from_profile = thread
+            .active_profile_id
+            .unwrap_or_else(|| "none".to_string());
+        g.update_thread_harness_and_profile(
+            thread_id,
+            target.harness,
+            &target.profile_id,
+            None,
+            now,
+        )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let ev = WsServerEvent::FallbackHandoff {
-        thread_id: thread_id.to_string(),
-        from_profile,
-        to_profile: target.profile_id,
-        reason: "manual_hot_swap".to_string(),
-        cooldown_until: None,
+        WsServerEvent::FallbackHandoff {
+            thread_id: thread_id.to_string(),
+            from_profile,
+            to_profile: target.profile_id,
+            reason: "manual_hot_swap".to_string(),
+            cooldown_until: None,
+        }
     };
     let _ = state.events_tx.send(ev.clone());
+    broadcast_inbox_snapshot(state);
     Ok(ev)
 }
 
@@ -806,6 +1087,12 @@ async fn handle_ws(socket: WebSocket, state: WebState) {
         }
     }
 
+    for pty_ev in list_alive_pty_snapshots(&state) {
+        if let Ok(txt) = serde_json::to_string(&pty_ev) {
+            let _ = sender.send(Message::Text(txt.into())).await;
+        }
+    }
+
     loop {
         tokio::select! {
             ev_res = rx.recv() => {
@@ -836,8 +1123,151 @@ async fn handle_ws(socket: WebSocket, state: WebState) {
     }
 }
 
+async fn execute_git_action_request(
+    state: &WebState,
+    thread_id: &str,
+    action: GitActionKind,
+    message: Option<String>,
+    remote: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<(StatusCode, Value), (StatusCode, String)> {
+    let thread = {
+        let g = state.store.lock().expect("vault mutex");
+        g.get_thread(thread_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("thread '{thread_id}' not found"),
+                )
+            })?
+    };
+
+    match action {
+        GitActionKind::Commit => {
+            let msg = message
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "chore: worktree checkpoint".to_string());
+            let wt = thread.worktree_path.clone();
+            let sha = tokio::task::spawn_blocking(move || {
+                stage_and_commit(
+                    Path::new(&wt),
+                    None,
+                    &msg,
+                    Some("Ridlo Abelian"),
+                    Some("ridlofalaky@gmail.com"),
+                )
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    redact_sensitive_text(&e.to_string()),
+                )
+            })?;
+            broadcast_inbox_snapshot(state);
+            Ok((StatusCode::OK, json!({ "committed": true, "sha": sha })))
+        }
+        GitActionKind::Push => {
+            let remote_name = remote
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "origin".to_string());
+            let (rec, rx) = state
+                .broker
+                .request_approval(
+                    thread_id,
+                    ApprovalKind::GitPush,
+                    &format!("Push branch {} to {remote_name}", thread.branch_name),
+                    &json!({ "branch": thread.branch_name, "remote": remote_name }).to_string(),
+                    600,
+                )
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            spawn_post_approval_executor(state.clone(), rec.clone(), rx);
+            dispatch_outbound_notifications(
+                state.clone(),
+                "Approval Required: Git Push".to_string(),
+                rec.summary.clone(),
+                thread_id.to_string(),
+                Some(rec.clone()),
+            );
+            Ok((StatusCode::ACCEPTED, json!(rec)))
+        }
+        GitActionKind::Pr => {
+            let pr_title = title
+                .or(message)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{}: {}", thread.title, thread.branch_name));
+            let (rec, rx) = state
+                .broker
+                .request_approval(
+                    thread_id,
+                    ApprovalKind::PrCreate,
+                    &format!("Create PR from branch {}: {pr_title}", thread.branch_name),
+                    &json!({
+                        "branch": thread.branch_name,
+                        "title": pr_title,
+                        "body": body.unwrap_or_default(),
+                    })
+                    .to_string(),
+                    600,
+                )
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            spawn_post_approval_executor(state.clone(), rec.clone(), rx);
+            dispatch_outbound_notifications(
+                state.clone(),
+                "Approval Required: Pull Request".to_string(),
+                rec.summary.clone(),
+                thread_id.to_string(),
+                Some(rec.clone()),
+            );
+            Ok((StatusCode::ACCEPTED, json!(rec)))
+        }
+    }
+}
+
 async fn handle_client_frame(state: &WebState, frame: WsClientFrame) {
     match frame {
+        WsClientFrame::ThreadCreate {
+            repo_root,
+            title,
+            harness,
+            profile_id,
+        } => {
+            let _ = create_managed_thread(
+                state,
+                &repo_root,
+                &title,
+                harness,
+                profile_id.as_deref(),
+                None,
+            )
+            .await;
+        }
+        WsClientFrame::TurnSend {
+            thread_id,
+            prompt,
+            annotations,
+        } => {
+            let _ = start_thread_turn(state, &thread_id, &prompt, annotations, false).await;
+        }
+        WsClientFrame::TurnCancel { thread_id } => {
+            let _ = cancel_thread_turn(state, &thread_id);
+        }
+        WsClientFrame::PtyInput {
+            thread_id,
+            bytes_b64,
+        } => {
+            let _ = handle_pty_input(state, &thread_id, &bytes_b64);
+        }
+        WsClientFrame::PtyResize {
+            thread_id,
+            cols,
+            rows,
+        } => {
+            let _ = handle_pty_resize(state, &thread_id, cols, rows);
+        }
         WsClientFrame::ProfileSwap {
             thread_id,
             target_profile_id,
@@ -854,52 +1284,17 @@ async fn handle_client_frame(state: &WebState, frame: WsClientFrame) {
             thread_id,
             target_node_id,
         } => {
-            let _ = request_thread_move(state, &thread_id, &target_node_id);
+            let _ = request_thread_move(state, &thread_id, &target_node_id, None, None);
         }
         WsClientFrame::GitAction {
             thread_id,
             action,
             message,
         } => {
-            let thread_opt = {
-                let g = state.store.lock().expect("vault mutex");
-                g.get_thread(&thread_id).ok().flatten()
-            };
-            let Some(thread) = thread_opt else {
-                return;
-            };
-            match action {
-                GitActionKind::Commit => {
-                    let msg = message.unwrap_or_else(|| "chore: worktree checkpoint".to_string());
-                    let _ = stage_and_commit(
-                        Path::new(&thread.worktree_path),
-                        None,
-                        &msg,
-                        Some("Ridlo Abelian"),
-                        Some("ridlofalaky@gmail.com"),
-                    );
-                }
-                GitActionKind::Push => {
-                    let _ = state.broker.request_approval(
-                        &thread_id,
-                        ApprovalKind::GitPush,
-                        &format!("Push branch {} to origin", thread.branch_name),
-                        &json!({ "branch": thread.branch_name }).to_string(),
-                        600,
-                    );
-                }
-                GitActionKind::Pr => {
-                    let _ = state.broker.request_approval(
-                        &thread_id,
-                        ApprovalKind::PrCreate,
-                        &format!("Create PR from branch {}", thread.branch_name),
-                        &json!({ "branch": thread.branch_name, "title": message }).to_string(),
-                        600,
-                    );
-                }
-            }
+            let _ =
+                execute_git_action_request(state, &thread_id, action, message, None, None, None)
+                    .await;
         }
-        _ => {}
     }
 }
 

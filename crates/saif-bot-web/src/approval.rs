@@ -126,6 +126,13 @@ impl ApprovalBroker {
             }
         }
 
+        let _ = self.events_tx.send(WsServerEvent::ApprovalResolved {
+            approval_id: updated.approval_id.clone(),
+            thread_id: updated.thread_id.clone(),
+            status: updated.status.clone(),
+            detail: None,
+        });
+
         Ok(updated)
     }
 
@@ -213,6 +220,11 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.status, "approved");
         assert_eq!(waiter.await.unwrap(), ApprovalDecision::Approve);
+        let ev_res = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev_res,
+            WsServerEvent::ApprovalResolved { status, .. } if status == "approved"
+        ));
 
         let err = broker
             .resolve_approval(&rec.approval_id, ApprovalDecision::Deny, "cli")

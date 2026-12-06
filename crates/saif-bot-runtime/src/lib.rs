@@ -18,7 +18,7 @@ pub use adapter::{
 };
 pub use fallback_runner::{
     AdapterFactory, DefaultAdapterFactory, FallbackExecutionReport, FallbackExecutor,
-    FallbackHandoffEvent, TurnCheckpoint,
+    FallbackHandoffEvent, FallbackRunError, TurnCheckpoint,
 };
 pub use guard::{AdmissionDecision, GuardError, SaifGuard};
 pub use harness_probe::{probe_local_binaries, BinaryProbe};
@@ -31,6 +31,6 @@ pub use mcp_audit::{
 };
 pub use meminfo::{parse_macos_memory, parse_proc_meminfo, read_host_memory, HostMemorySnapshot};
 pub use pty_mux::{
-    PtyIpcClientMsg, PtyIpcServerMsg, PtySessionConfig, PtySocketClient, PtySocketServer,
+    PtyEvent, PtyIpcClientMsg, PtyIpcServerMsg, PtySessionConfig, PtySocketClient, PtySocketServer,
     PtySupervisor,
 };

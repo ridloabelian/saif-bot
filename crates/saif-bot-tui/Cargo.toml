@@ -9,6 +9,7 @@ authors.workspace = true
 saif-bot-core = { path = "../saif-bot-core" }
 saif-bot-vault = { path = "../saif-bot-vault" }
 saif-bot-git = { path = "../saif-bot-git" }
+base64.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true

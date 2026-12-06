@@ -1,12 +1,14 @@
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 
 mod service;
 use saif_bot_core::{
-    load_or_default_config, resolve_home_dir, AccountState, ApprovalDecision,
-    DiffAnnotationPayload, HarnessKind, InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus,
-    SaifBotConfig, ThreadMode,
+    load_or_default_config, redact_sensitive_text, resolve_home_dir, AccountState,
+    ApprovalDecision, DiffAnnotationPayload, HarnessKind, InboxState, LoginProfileRecord,
+    NodeSnapshot, NodeStatus, SaifBotConfig, ThreadMode, WsServerEvent,
 };
 use saif_bot_git::{
     collect_worktree_diff, export_clean_patch_bundle, format_diff_review_prompt, WorktreeManager,
@@ -20,17 +22,19 @@ use saif_bot_mesh::{
 use saif_bot_runtime::harness_probe::resolve_binary_path;
 use saif_bot_runtime::{
     probe_local_binaries, read_host_memory, run_headless_agy_login, run_mcp_audit,
-    run_mcp_audit_optional, AdmissionDecision, BinaryProbe, HostMemorySnapshot, McpAuditReport,
-    SaifGuard,
+    run_mcp_audit_optional, AdapterEvent, AdmissionDecision, BinaryProbe, DefaultAdapterFactory,
+    FallbackExecutor, FallbackHandoffEvent, HostMemorySnapshot, McpAuditReport, PtyIpcServerMsg,
+    PtySessionConfig, PtySocketClient, PtySocketServer, PtySupervisor, SaifGuard,
 };
 use saif_bot_tui::{run_tui, TuiConnectConfig};
 use saif_bot_vault::{
-    classify_quota_state, parse_agy_usage_json, CandidateProfile, CapsuleLayout, CapsuleManager,
-    DiffAnnotationRecord, FallbackFsm, NewThreadRecord, SecretScope, VaultStore,
+    apply_headless_browser_guard, classify_quota_state, parse_agy_usage_json, CandidateProfile,
+    CapsuleLayout, CapsuleManager, DiffAnnotationRecord, FallbackFsm, NewThreadRecord, SecretScope,
+    VaultStore,
 };
 use saif_bot_web::{
-    serve, spawn_long_poll_loop, TelegramApprovalAdapter, TelegramConfig, VapidKeys, WebConfig,
-    WebState,
+    serve, spawn_long_poll_loop, MeshRuntimeCreds, TelegramApprovalAdapter, TelegramConfig,
+    VapidKeys, WebConfig, WebState,
 };
 use serde::Serialize;
 use service::{
@@ -39,10 +43,12 @@ use service::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -345,6 +351,10 @@ enum ThreadCommand {
     },
     /// Atomically move a thread and clean git patch bundle (`< 50 MiB`) to another Tailscale node
     Move(ThreadMoveArgs),
+    /// Send a prompt (and optional draft diff annotations) to a thread via FallbackExecutor
+    Send(ThreadSendArgs),
+    /// Attach interactively to a thread's persistent PTY Unix socket (`Ctrl+]` to detach)
+    Attach(ThreadAttachArgs),
     /// Mark a thread Idle and optionally prune its worktree/branch
     Stop {
         thread_id: String,
@@ -353,6 +363,26 @@ enum ThreadCommand {
         #[arg(long)]
         delete_branch: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct ThreadSendArgs {
+    thread_id: String,
+    #[arg(long)]
+    prompt: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    include_annotations: bool,
+    #[arg(long, default_value_t = 4)]
+    max_hops: usize,
+}
+
+#[derive(Debug, Args)]
+struct ThreadAttachArgs {
+    thread_id: String,
+    #[arg(long)]
+    spawn_shell: bool,
 }
 
 #[derive(Debug, Args)]
@@ -520,6 +550,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 cmd_thread_export_patch(&home, &thread_id, &out, json)
             }
             ThreadCommand::Move(args) => cmd_thread_move(&home, &cfg, args, json),
+            ThreadCommand::Send(args) => cmd_thread_send(&home, &cfg, args, json),
+            ThreadCommand::Attach(args) => cmd_thread_attach(&home, args),
             ThreadCommand::Stop {
                 thread_id,
                 prune_worktree,
@@ -1663,6 +1695,22 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
         }
     };
 
+    let local_node_id = args
+        .node_id
+        .clone()
+        .unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
+
+    let mesh_creds = args
+        .mesh_secret
+        .clone()
+        .or_else(|| scope.get_secret("SAIF_BOT_MESH_SECRET"))
+        .filter(|s| !s.trim().is_empty())
+        .map(|cluster_secret| MeshRuntimeCreds {
+            node_id: local_node_id.clone(),
+            cluster_secret,
+            node_key_pkcs8_b64: scope.get_secret("SAIF_BOT_MESH_NODE_KEY"),
+        });
+
     let mesh_spec = match args.mesh_bind.clone() {
         Some(mesh_bind) => {
             let cluster_secret = args
@@ -1672,14 +1720,10 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
                 .context(
                     "`--mesh-bind` requires `--mesh-secret` or SAIF_BOT_MESH_SECRET in ~/.saif-bot/.env",
                 )?;
-            let mesh_node_id = args
-                .node_id
-                .clone()
-                .unwrap_or_else(|| detect_local_hostname("local").to_ascii_lowercase());
             Some((
                 mesh_bind,
                 cluster_secret,
-                mesh_node_id,
+                local_node_id.clone(),
                 args.allow_loopback_mesh,
             ))
         }
@@ -1725,23 +1769,31 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
         allow_non_loopback: args.allow_non_loopback,
         vapid_keys,
         telegram: telegram.clone(),
+        memory_override_for_tests: None,
     };
 
     let store_arc = Arc::new(Mutex::new(store));
-    let state = WebState::new(
+    let mut state = WebState::new(
         home.to_path_buf(),
         cfg.clone(),
         web_cfg.clone(),
         Arc::clone(&store_arc),
     );
+    if let Some(creds) = mesh_creds {
+        state = state.with_mesh_credentials(creds);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
     let cfg_for_mesh = cfg.clone();
+    let cfg_for_hk = cfg.clone();
     let home_for_mesh = home.to_path_buf();
     let store_for_mesh = Arc::clone(&store_arc);
+    let store_for_hk = Arc::clone(&store_arc);
+    let events_for_mesh = state.events_tx.clone();
+    let events_for_hk = state.events_tx.clone();
     rt.block_on(async move {
         let cancel = CancellationToken::new();
         let mesh_handle =
@@ -1758,7 +1810,8 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
                     ..Default::default()
                 };
                 let mesh_state =
-                    MeshState::new(home_for_mesh, cfg_for_mesh, mesh_cfg, store_for_mesh);
+                    MeshState::new(home_for_mesh, cfg_for_mesh, mesh_cfg, store_for_mesh)
+                        .with_events_tx(events_for_mesh);
                 let mesh_cancel = cancel.clone();
                 eprintln!("saif-bot mesh listener binding on {mesh_bind}");
                 Some(tokio::spawn(async move {
@@ -1779,6 +1832,90 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
                 )
             });
 
+        let hk_cancel = cancel.clone();
+        let hk_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = hk_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let mem = read_host_memory().ok();
+                        if let Ok(Ok(topo)) = tokio::task::spawn_blocking(discover_tailscale_topology).await {
+                            let max_sessions = mem
+                                .as_ref()
+                                .map(|m| ((m.total_mb().saturating_sub(1536)) / 600).clamp(1, 16) as u32)
+                                .unwrap_or(4);
+                            if let Ok(g) = store_for_hk.lock() {
+                                let active = g
+                                    .list_threads()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|t| t.migrated_to_node.is_none() && t.inbox_state != InboxState::Idle)
+                                    .count();
+                                let _ = merge_discovered_nodes(
+                                    &g,
+                                    &topo,
+                                    mem.as_ref(),
+                                    u32::try_from(active).unwrap_or(0),
+                                    max_sessions,
+                                    Utc::now().timestamp(),
+                                );
+                            }
+                        }
+
+                        let now = Utc::now().timestamp();
+                        if let Ok(g) = store_for_hk.lock() {
+                            if let Ok(mut profiles) = g.list_profiles() {
+                                let recovered = FallbackFsm::recover_cooldowns(&mut profiles, now);
+                                for pid in recovered {
+                                    let _ = g.update_profile_state(
+                                        &pid,
+                                        AccountState::Active,
+                                        None,
+                                        None,
+                                        now,
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(m) = mem {
+                            let (def_cfg, def_mcp) = default_mcp_paths();
+                            if let Ok(mcp) = run_mcp_audit_optional(
+                                &def_cfg,
+                                &def_mcp,
+                                cfg_for_hk.guard.mcp_warn_mb,
+                                cfg_for_hk.guard.mcp_warn_procs,
+                            ) {
+                                let peers: Vec<NodeSnapshot> = store_for_hk
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.list_nodes().ok())
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|n| n.node_id != local_node_id)
+                                    .collect();
+                                let decision = SaifGuard::evaluate(
+                                    HarnessKind::Agy,
+                                    &m,
+                                    &mcp,
+                                    &peers,
+                                    &cfg_for_hk.guard,
+                                );
+                                let _ = events_for_hk.send(WsServerEvent::GuardAdvisory {
+                                    node_id: local_node_id.clone(),
+                                    mem_available_mb: m.available_mb(),
+                                    live_mcp_rss_mb: mcp.summary.total_rss_mb,
+                                    decision: decision.kind_label().to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let sig_cancel = cancel.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
@@ -1787,6 +1924,7 @@ fn cmd_daemon(home: &Path, cfg: &SaifBotConfig, args: DaemonArgs) -> Result<Exit
 
         eprintln!("saif-bot daemon listening on http://{bind_addr}");
         let res = serve(&web_cfg, state, cancel).await;
+        hk_handle.abort();
         if let Some(h) = tg_handle {
             h.abort();
         }
@@ -2286,6 +2424,327 @@ fn cmd_service_tailscale_serve(
         println!("  Reset:  {}", plan.reset_cmd.join(" "));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_thread_send(
+    home: &Path,
+    cfg: &SaifBotConfig,
+    args: ThreadSendArgs,
+    json: bool,
+) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(&args.thread_id)?
+        .with_context(|| format!("thread '{}' not found", args.thread_id))?;
+    if let Some(dest) = &thread.migrated_to_node {
+        bail!(
+            "thread '{}' has migrated to node '{}' and is read-only",
+            thread.thread_id,
+            dest
+        );
+    }
+
+    if let Some(pid) = &args.profile {
+        if store.get_profile(pid)?.is_none() {
+            bail!("profile '{pid}' not found");
+        }
+    }
+
+    let review_xml = if args.include_annotations {
+        let drafts = store.list_diff_annotations(&args.thread_id, Some("draft"))?;
+        if drafts.is_empty() {
+            String::new()
+        } else {
+            let payloads: Vec<DiffAnnotationPayload> = drafts
+                .into_iter()
+                .map(|d| DiffAnnotationPayload {
+                    file_path: d.file_path,
+                    hunk_header: d.hunk_header,
+                    old_line: d.old_line,
+                    new_line: d.new_line,
+                    comment: d.comment,
+                })
+                .collect();
+            format_diff_review_prompt(&thread.thread_id, &thread.branch_name, &payloads)
+        }
+    } else {
+        String::new()
+    };
+
+    let raw_prompt = args.prompt.as_deref().unwrap_or("").trim();
+    let final_prompt = match (raw_prompt.is_empty(), review_xml.is_empty()) {
+        (true, true) => bail!("--prompt or draft annotations (--include-annotations) required"),
+        (true, false) => review_xml,
+        (false, true) => raw_prompt.to_string(),
+        (false, false) => format!("{raw_prompt}\n\n{review_xml}"),
+    };
+
+    let seq = store.next_turn_seq(&thread.thread_id)?;
+    let store_arc = Arc::new(Mutex::new(store));
+    let scope = SecretScope::load_from_home(home, false, true);
+    let factory = DefaultAdapterFactory;
+    let preferred = args.profile.or(thread.active_profile_id);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(async {
+        let (ad_tx, mut ad_rx) = tokio::sync::mpsc::unbounded_channel::<AdapterEvent>();
+        let (ho_tx, mut ho_rx) = tokio::sync::mpsc::unbounded_channel::<FallbackHandoffEvent>();
+
+        let ad_task = tokio::spawn(async move {
+            while let Some(ev) = ad_rx.recv().await {
+                if !json {
+                    match ev {
+                        AdapterEvent::TextDelta(t) => {
+                            print!("{}", redact_sensitive_text(&t));
+                            let _ = std::io::stdout().flush();
+                        }
+                        AdapterEvent::ThinkingDelta(t) => {
+                            eprint!("[thinking] {}", redact_sensitive_text(&t));
+                        }
+                        AdapterEvent::ToolStart { name, .. } => {
+                            eprintln!("\n[tool:start] {name}");
+                        }
+                        AdapterEvent::ToolComplete { name, ok, .. } => {
+                            eprintln!("[tool:done] {name} ({})", if ok { "ok" } else { "failed" });
+                        }
+                        AdapterEvent::SessionReady { .. } | AdapterEvent::Completed { .. } => {}
+                    }
+                }
+            }
+        });
+        let ho_task = tokio::spawn(async move {
+            while let Some(ho) = ho_rx.recv().await {
+                if !json {
+                    eprintln!(
+                        "\n[fallback] {} -> {} ({})",
+                        ho.from_profile, ho.to_profile, ho.reason
+                    );
+                }
+            }
+        });
+
+        let exec = FallbackExecutor {
+            store: Arc::clone(&store_arc),
+            policy: &cfg.fallback,
+            factory: &factory,
+            saif_bot_home: home,
+            scope: &scope,
+        };
+        let res = exec
+            .execute_turn(
+                &thread.thread_id,
+                seq,
+                preferred.as_deref(),
+                thread.external_session_id,
+                &final_prompt,
+                Path::new(&thread.worktree_path),
+                args.max_hops.max(1),
+                ad_tx,
+                Some(ho_tx),
+                CancellationToken::new(),
+            )
+            .await;
+        let _ = ad_task.await;
+        let _ = ho_task.await;
+        res
+    })?;
+
+    if args.include_annotations {
+        if let Ok(g) = store_arc.lock() {
+            let _ = g.mark_annotations_sent(&thread.thread_id, &report.turn_id);
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "thread_id": thread.thread_id,
+                "turn_id": report.turn_id,
+                "active_profile_id": report.active_profile_id,
+                "active_harness": report.active_harness,
+                "fallback_count": report.fallback_count,
+                "stop_reason": report.output.stop_reason,
+                "final_text": redact_sensitive_text(&report.output.final_text),
+            }))?
+        );
+    } else {
+        println!(
+            "\n[done turn={} profile={} harness={} fallbacks={}]",
+            report.turn_id, report.active_profile_id, report.active_harness, report.fallback_count
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+struct RawModeRestore(bool);
+
+impl Drop for RawModeRestore {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
+fn cmd_thread_attach(home: &Path, args: ThreadAttachArgs) -> Result<ExitCode> {
+    let (_, store) = open_vault(home)?;
+    let thread = store
+        .get_thread(&args.thread_id)?
+        .with_context(|| format!("thread '{}' not found", args.thread_id))?;
+
+    let sock_path = home.join("run").join(format!("{}.sock", thread.thread_id));
+    let profile_opt = match &thread.active_profile_id {
+        Some(pid) => store.get_profile(pid)?,
+        None => None,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let exit_code = rt.block_on(async move {
+        let _owned_pty = if !sock_path.exists() {
+            if !args.spawn_shell {
+                bail!(
+                    "no active PTY socket at {} (pass `--spawn-shell` or start PTY via daemon)",
+                    sock_path.display()
+                );
+            }
+            let scope = SecretScope::load_from_home(home, false, true);
+            let mut env = match profile_opt {
+                Some(prof) => {
+                    let layout = CapsuleManager::layout_for(
+                        Path::new(&prof.capsule_dir),
+                        &prof.profile_id,
+                        prof.harness,
+                    );
+                    layout.harness_env(&scope, home)
+                }
+                None => {
+                    let mut m = scope.build_child_env(home, &[]);
+                    apply_headless_browser_guard(&mut m);
+                    m
+                }
+            };
+            env.insert("SAIF_THREAD_ID".to_string(), thread.thread_id.clone());
+            if let Some(port) = thread.allocated_port {
+                env.insert("SAIF_PORT_BASE".to_string(), port.to_string());
+                env.insert("PORT".to_string(), port.to_string());
+            }
+
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            let cwd = if Path::new(&thread.worktree_path).is_dir() {
+                PathBuf::from(&thread.worktree_path)
+            } else {
+                home.to_path_buf()
+            };
+            let sup = PtySupervisor::spawn(PtySessionConfig {
+                thread_id: thread.thread_id.clone(),
+                program: shell,
+                args: Vec::new(),
+                cwd,
+                env,
+                cols: 100,
+                rows: 30,
+                scrollback_limit_bytes: 256 * 1024,
+            })?;
+            let srv = PtySocketServer::bind(sock_path.clone(), Arc::clone(&sup))?;
+            let _ = store.update_thread_state(
+                &thread.thread_id,
+                thread.inbox_state,
+                None,
+                None,
+                Some(&sock_path.to_string_lossy()),
+                Utc::now().timestamp(),
+            );
+            Some((sup, srv))
+        } else {
+            None
+        };
+
+        let mut client = PtySocketClient::connect(&sock_path).await?;
+        let is_tty = std::io::stdin().is_terminal();
+        let _raw_guard = RawModeRestore(if is_tty {
+            crossterm::terminal::enable_raw_mode().is_ok()
+        } else {
+            false
+        });
+
+        let mut stdin = tokio::io::stdin();
+        let mut stdin_open = true;
+        let mut buf = [0u8; 1024];
+
+        loop {
+            tokio::select! {
+                msg_res = client.read_msg() => {
+                    match msg_res? {
+                        Some(PtyIpcServerMsg::Snapshot { scrollback_b64, lines, .. }) => {
+                            if let Ok(raw) = BASE64.decode(scrollback_b64.as_bytes()) {
+                                if !raw.is_empty() {
+                                    let txt = String::from_utf8_lossy(&raw);
+                                    let safe = redact_sensitive_text(&txt);
+                                    print!("{safe}");
+                                } else {
+                                    for l in lines {
+                                        if !l.is_empty() {
+                                            println!("{}", redact_sensitive_text(&l));
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = std::io::stdout().flush();
+                        }
+                        Some(PtyIpcServerMsg::Chunk { bytes_b64 }) => {
+                            if let Ok(raw) = BASE64.decode(bytes_b64.as_bytes()) {
+                                let txt = String::from_utf8_lossy(&raw);
+                                print!("{}", redact_sensitive_text(&txt));
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                        Some(PtyIpcServerMsg::Exited { exit_code }) => {
+                            return Ok::<i32, anyhow::Error>(exit_code.unwrap_or(0));
+                        }
+                        Some(PtyIpcServerMsg::Error { message }) => {
+                            eprintln!("pty error: {}", redact_sensitive_text(&message));
+                        }
+                        None => return Ok(0),
+                    }
+                }
+                read_res = stdin.read(&mut buf), if stdin_open => {
+                    match read_res {
+                        Ok(0) => {
+                            stdin_open = false;
+                        }
+                        Ok(n) => {
+                            let slice = &buf[..n];
+                            if let Some(pos) = slice.iter().position(|&b| b == 0x1d) {
+                                if pos > 0 {
+                                    let _ = client.send_input(&slice[..pos]).await;
+                                }
+                                let _ = client.detach().await;
+                                println!("\r\n[detached]");
+                                return Ok(0);
+                            }
+                            client.send_input(slice).await?;
+                        }
+                        Err(_) => {
+                            stdin_open = false;
+                        }
+                    }
+                }
+            }
+        }
+    })?;
+
+    Ok(ExitCode::from(
+        u8::try_from(exit_code.clamp(0, 255)).unwrap_or(1),
+    ))
 }
 
 fn cmd_tui(home: &Path, args: TuiArgs) -> Result<ExitCode> {

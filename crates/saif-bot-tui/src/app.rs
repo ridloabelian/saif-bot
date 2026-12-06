@@ -6,8 +6,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 use saif_bot_core::rpc::TurnDeltaKind;
 use saif_bot_core::{
-    ApprovalKind, InboxState, LoginProfileRecord, TerminalScreenBuffer, ThreadMode, ThreadSummary,
-    WsServerEvent,
+    ApprovalKind, GitActionKind, InboxState, LoginProfileRecord, NodeSnapshot, NodeStatus,
+    TerminalScreenBuffer, ThreadMode, ThreadSummary, WsServerEvent,
 };
 use std::collections::BTreeMap;
 
@@ -48,6 +48,15 @@ pub struct PendingApprovalItem {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiInputMode {
+    Normal,
+    Prompt,
+    GitCommit,
+    MoveNode,
+    PtyRaw,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
     None,
@@ -60,6 +69,24 @@ pub enum TuiAction {
         thread_id: String,
         target_profile_id: String,
     },
+    SendPrompt {
+        thread_id: String,
+        prompt: String,
+    },
+    CancelTurn(String),
+    MoveThread {
+        thread_id: String,
+        target_node_id: String,
+    },
+    GitAction {
+        thread_id: String,
+        action: GitActionKind,
+        message: Option<String>,
+    },
+    PtyInput {
+        thread_id: String,
+        bytes: Vec<u8>,
+    },
 }
 
 /// Stateful pure-Rust TUI application model rendered via `ratatui`.
@@ -67,10 +94,13 @@ pub enum TuiAction {
 pub struct TuiApp {
     pub threads: Vec<ThreadSummary>,
     pub profiles: Vec<LoginProfileRecord>,
+    pub nodes: Vec<NodeSnapshot>,
     pub pending_approvals: Vec<PendingApprovalItem>,
     pub selected_idx: usize,
     pub active_pane: TuiPane,
     pub view_mode: ThreadMode,
+    pub input_mode: TuiInputMode,
+    pub input_buffer: String,
     pub transcripts: BTreeMap<String, Vec<String>>,
     pub terminal: TerminalScreenBuffer,
     pub diff_preview: String,
@@ -82,10 +112,13 @@ impl Default for TuiApp {
         Self {
             threads: Vec::new(),
             profiles: Vec::new(),
+            nodes: Vec::new(),
             pending_approvals: Vec::new(),
             selected_idx: 0,
             active_pane: TuiPane::Inbox,
             view_mode: ThreadMode::Chat,
+            input_mode: TuiInputMode::Normal,
+            input_buffer: String::new(),
             transcripts: BTreeMap::new(),
             terminal: TerminalScreenBuffer::new(100, 30),
             diff_preview: String::new(),
@@ -195,6 +228,19 @@ impl TuiApp {
                     });
                 }
             }
+            WsServerEvent::ApprovalResolved {
+                approval_id,
+                thread_id,
+                status,
+                detail,
+            } => {
+                self.pending_approvals
+                    .retain(|a| a.approval_id != approval_id);
+                self.status_banner = match detail {
+                    Some(msg) => format!("Approval {approval_id} ({thread_id}) {status}: {msg}"),
+                    None => format!("Approval {approval_id} ({thread_id}) -> {status}"),
+                };
+            }
             WsServerEvent::GuardAdvisory {
                 node_id,
                 mem_available_mb,
@@ -209,6 +255,9 @@ impl TuiApp {
     }
 
     pub fn handle_key(&mut self, code: KeyCode) -> TuiAction {
+        if self.input_mode != TuiInputMode::Normal {
+            return self.handle_input_mode_key(code);
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => TuiAction::Quit,
             KeyCode::Tab => {
@@ -232,6 +281,69 @@ impl TuiApp {
                 };
                 self.status_banner = format!("Switched viewport mode to {}", self.view_mode);
                 TuiAction::ToggleMode(self.view_mode)
+            }
+            KeyCode::Char('i') => {
+                if self.selected_thread().is_some() {
+                    self.input_buffer.clear();
+                    match self.view_mode {
+                        ThreadMode::Terminal => {
+                            self.input_mode = TuiInputMode::PtyRaw;
+                            self.status_banner =
+                                "PTY input mode (Enter: send line, Esc: cancel)".to_string();
+                        }
+                        ThreadMode::Chat => {
+                            self.input_mode = TuiInputMode::Prompt;
+                            self.status_banner =
+                                "Prompt mode (Enter: send, Esc: cancel)".to_string();
+                        }
+                    }
+                }
+                TuiAction::None
+            }
+            KeyCode::Char('x') => {
+                if let Some(tid) = self.selected_thread().map(|t| t.thread_id.clone()) {
+                    self.status_banner = format!("Cancel requested for {tid}");
+                    TuiAction::CancelTurn(tid)
+                } else {
+                    TuiAction::None
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.selected_thread().is_some() {
+                    self.input_buffer.clear();
+                    self.input_mode = TuiInputMode::GitCommit;
+                    self.status_banner =
+                        "Commit message mode (Enter: commit, Esc: cancel)".to_string();
+                }
+                TuiAction::None
+            }
+            KeyCode::Char('p') => {
+                if let Some(tid) = self.selected_thread().map(|t| t.thread_id.clone()) {
+                    self.status_banner = format!("Requested git push approval for {tid}");
+                    TuiAction::GitAction {
+                        thread_id: tid,
+                        action: GitActionKind::Push,
+                        message: None,
+                    }
+                } else {
+                    TuiAction::None
+                }
+            }
+            KeyCode::Char('m') => {
+                if let Some(thr) = self.selected_thread().cloned() {
+                    let prefill = self
+                        .nodes
+                        .iter()
+                        .find(|n| n.node_id != thr.owner_node_id && n.status == NodeStatus::Online)
+                        .or_else(|| self.nodes.iter().find(|n| n.node_id != thr.owner_node_id))
+                        .map(|n| n.node_id.clone())
+                        .unwrap_or_default();
+                    self.input_buffer = prefill;
+                    self.input_mode = TuiInputMode::MoveNode;
+                    self.status_banner =
+                        "Move Thread target node (Enter: request move, Esc: cancel)".to_string();
+                }
+                TuiAction::None
             }
             KeyCode::Char('a') => {
                 if let Some(first) = self.pending_approvals.first().cloned() {
@@ -267,6 +379,76 @@ impl TuiApp {
                 TuiAction::None
             }
             KeyCode::Char('r') => TuiAction::Refresh,
+            _ => TuiAction::None,
+        }
+    }
+
+    fn handle_input_mode_key(&mut self, code: KeyCode) -> TuiAction {
+        match code {
+            KeyCode::Esc => {
+                self.input_mode = TuiInputMode::Normal;
+                self.input_buffer.clear();
+                self.status_banner = "Cancelled input".to_string();
+                TuiAction::None
+            }
+            KeyCode::Backspace => {
+                self.input_buffer.pop();
+                TuiAction::None
+            }
+            KeyCode::Char(c) => {
+                self.input_buffer.push(c);
+                TuiAction::None
+            }
+            KeyCode::Enter => {
+                let buf = std::mem::take(&mut self.input_buffer);
+                let mode = self.input_mode;
+                self.input_mode = TuiInputMode::Normal;
+                let Some(thr) = self.selected_thread() else {
+                    return TuiAction::None;
+                };
+                let tid = thr.thread_id.clone();
+                match mode {
+                    TuiInputMode::Prompt => {
+                        if buf.trim().is_empty() {
+                            TuiAction::None
+                        } else {
+                            TuiAction::SendPrompt {
+                                thread_id: tid,
+                                prompt: buf,
+                            }
+                        }
+                    }
+                    TuiInputMode::GitCommit => TuiAction::GitAction {
+                        thread_id: tid,
+                        action: GitActionKind::Commit,
+                        message: if buf.trim().is_empty() {
+                            None
+                        } else {
+                            Some(buf)
+                        },
+                    },
+                    TuiInputMode::MoveNode => {
+                        let target = buf.trim().to_string();
+                        if target.is_empty() {
+                            TuiAction::None
+                        } else {
+                            TuiAction::MoveThread {
+                                thread_id: tid,
+                                target_node_id: target,
+                            }
+                        }
+                    }
+                    TuiInputMode::PtyRaw => {
+                        let mut bytes = buf.into_bytes();
+                        bytes.push(b'\n');
+                        TuiAction::PtyInput {
+                            thread_id: tid,
+                            bytes,
+                        }
+                    }
+                    TuiInputMode::Normal => TuiAction::None,
+                }
+            }
             _ => TuiAction::None,
         }
     }
@@ -407,11 +589,18 @@ impl TuiApp {
             .block(Block::default().borders(Borders::ALL).title(right_title));
         frame.render_widget(right_pane, body_chunks[1]);
 
-        let footer = Paragraph::new(format!(
-            "j/k:Move  Tab:Pane  t:Chat<->PTY  s:HotSwap  a/d:Approve/Deny ({})  r:Sync  q:Quit | {}",
-            self.pending_approvals.len(),
-            self.status_banner
-        ));
+        let footer_text = match self.input_mode {
+            TuiInputMode::Normal => format!(
+                "j/k:Move Tab:Pane t:Mode i:Input x:Cancel c:Commit p:Push m:Move s:Swap a/d:Apr({}) q:Quit | {}",
+                self.pending_approvals.len(),
+                self.status_banner
+            ),
+            TuiInputMode::Prompt => format!("Prompt> {}_  (Enter:Send, Esc:Cancel)", self.input_buffer),
+            TuiInputMode::GitCommit => format!("CommitMsg> {}_  (Enter:Commit, Esc:Cancel)", self.input_buffer),
+            TuiInputMode::MoveNode => format!("MoveToNode> {}_  (Enter:Request, Esc:Cancel)", self.input_buffer),
+            TuiInputMode::PtyRaw => format!("PtyInput> {}_  (Enter:SendLine, Esc:Cancel)", self.input_buffer),
+        };
+        let footer = Paragraph::new(footer_text);
         frame.render_widget(footer, root_chunks[2]);
     }
 }
@@ -553,5 +742,136 @@ mod tests {
             }
         );
         assert_eq!(app.handle_key(KeyCode::Char('q')), TuiAction::Quit);
+    }
+
+    #[test]
+    fn handles_prompt_cancel_git_move_pty_and_approval_resolved() {
+        let mut app = TuiApp::default();
+        app.nodes.push(NodeSnapshot {
+            node_id: "local".into(),
+            hostname: "saif-group".into(),
+            magic_dns: "saif-group.ts.net".into(),
+            tailscale_ip: "100.85.55.67".into(),
+            os: "linux".into(),
+            total_ram_mb: 7623,
+            avail_ram_mb: 5000,
+            active_sessions: 0,
+            max_sessions: 4,
+            status: NodeStatus::Online,
+            last_heartbeat_at: 100,
+        });
+        app.nodes.push(NodeSnapshot {
+            node_id: "gmktec".into(),
+            hostname: "gmktec".into(),
+            magic_dns: "gmktec.ts.net".into(),
+            tailscale_ip: "100.101.211.85".into(),
+            os: "linux".into(),
+            total_ram_mb: 32768,
+            avail_ram_mb: 24000,
+            active_sessions: 0,
+            max_sessions: 6,
+            status: NodeStatus::Online,
+            last_heartbeat_at: 100,
+        });
+        app.apply_server_event(WsServerEvent::InboxSnapshot {
+            threads: vec![ThreadSummary {
+                thread_id: "t-wave6".into(),
+                title: "Wave 6 TUI".into(),
+                repo_root: "/repo".into(),
+                worktree_path: "/wt".into(),
+                branch_name: "saif/w6".into(),
+                owner_node_id: "local".into(),
+                active_profile_id: Some("agy-01".into()),
+                harness: HarnessKind::Agy,
+                inbox_state: InboxState::Working,
+                mode_preference: ThreadMode::Chat,
+                updated_at: 200,
+            }],
+        });
+
+        app.apply_server_event(WsServerEvent::ApprovalRequired {
+            approval_id: "apr-w6".into(),
+            thread_id: "t-wave6".into(),
+            kind: ApprovalKind::GitPush,
+            summary: "Push".into(),
+            expires_at: 9999999,
+        });
+        assert_eq!(app.pending_approvals.len(), 1);
+        app.apply_server_event(WsServerEvent::ApprovalResolved {
+            approval_id: "apr-w6".into(),
+            thread_id: "t-wave6".into(),
+            status: "executed".into(),
+            detail: Some("Pushed".into()),
+        });
+        assert!(app.pending_approvals.is_empty());
+
+        // Prompt mode
+        assert_eq!(app.handle_key(KeyCode::Char('i')), TuiAction::None);
+        for c in "fix tests".chars() {
+            assert_eq!(app.handle_key(KeyCode::Char(c)), TuiAction::None);
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter),
+            TuiAction::SendPrompt {
+                thread_id: "t-wave6".into(),
+                prompt: "fix tests".into(),
+            }
+        );
+
+        // Cancel & push
+        assert_eq!(
+            app.handle_key(KeyCode::Char('x')),
+            TuiAction::CancelTurn("t-wave6".into())
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::Char('p')),
+            TuiAction::GitAction {
+                thread_id: "t-wave6".into(),
+                action: GitActionKind::Push,
+                message: None,
+            }
+        );
+
+        // Commit mode
+        assert_eq!(app.handle_key(KeyCode::Char('c')), TuiAction::None);
+        for c in "wip".chars() {
+            app.handle_key(KeyCode::Char(c));
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter),
+            TuiAction::GitAction {
+                thread_id: "t-wave6".into(),
+                action: GitActionKind::Commit,
+                message: Some("wip".into()),
+            }
+        );
+
+        // Move Thread prefill
+        assert_eq!(app.handle_key(KeyCode::Char('m')), TuiAction::None);
+        assert_eq!(app.input_buffer, "gmktec");
+        assert_eq!(
+            app.handle_key(KeyCode::Enter),
+            TuiAction::MoveThread {
+                thread_id: "t-wave6".into(),
+                target_node_id: "gmktec".into(),
+            }
+        );
+
+        // Terminal mode PtyRaw input
+        assert_eq!(
+            app.handle_key(KeyCode::Char('t')),
+            TuiAction::ToggleMode(ThreadMode::Terminal)
+        );
+        assert_eq!(app.handle_key(KeyCode::Char('i')), TuiAction::None);
+        for c in "ls".chars() {
+            app.handle_key(KeyCode::Char(c));
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter),
+            TuiAction::PtyInput {
+                thread_id: "t-wave6".into(),
+                bytes: b"ls\n".to_vec(),
+            }
+        );
     }
 }

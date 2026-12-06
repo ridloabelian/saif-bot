@@ -1,4 +1,6 @@
 use crate::app::{PendingApprovalItem, TuiAction, TuiApp};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -86,7 +88,11 @@ pub async fn run_tui(cfg: TuiConnectConfig) -> Result<(), TuiError> {
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
+                    let prev_tid = app.selected_thread().map(|t| t.thread_id.clone());
                     let action = app.handle_key(key.code);
+                    if app.selected_thread().map(|t| t.thread_id.as_str()) != prev_tid.as_deref() {
+                        refresh_selected_thread_details(&cfg.saif_bot_home, &mut app);
+                    }
                     if apply_action(&cfg.saif_bot_home, &mut app, ws_stream.as_mut(), action)
                         .await?
                     {
@@ -171,9 +177,136 @@ async fn apply_action(
                 }
             }
         }
+        TuiAction::SendPrompt { thread_id, prompt } => {
+            if let Some(stream) = ws {
+                let frame = WsClientFrame::TurnSend {
+                    thread_id: thread_id.clone(),
+                    prompt,
+                    annotations: Vec::new(),
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    let _ = stream.send(Message::Text(txt.into())).await;
+                }
+                app.status_banner = format!("Dispatched prompt to {thread_id}");
+            } else {
+                app.status_banner =
+                    "SendPrompt requires daemon WS (`saif-bot tui --ws-url ...`)".to_string();
+            }
+        }
+        TuiAction::CancelTurn(thread_id) => {
+            if let Some(stream) = ws {
+                let frame = WsClientFrame::TurnCancel {
+                    thread_id: thread_id.clone(),
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    let _ = stream.send(Message::Text(txt.into())).await;
+                }
+                app.status_banner = format!("Sent cancel for {thread_id}");
+            } else {
+                app.status_banner =
+                    "CancelTurn requires daemon WS (`saif-bot tui --ws-url ...`)".to_string();
+            }
+        }
+        TuiAction::MoveThread {
+            thread_id,
+            target_node_id,
+        } => {
+            if let Some(stream) = ws {
+                let frame = WsClientFrame::ThreadMove {
+                    thread_id: thread_id.clone(),
+                    target_node_id: target_node_id.clone(),
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    let _ = stream.send(Message::Text(txt.into())).await;
+                }
+                app.status_banner =
+                    format!("Requested Move Thread {thread_id} -> {target_node_id}");
+            } else {
+                app.status_banner =
+                    "MoveThread requires daemon WS (`saif-bot tui --ws-url ...`)".to_string();
+            }
+        }
+        TuiAction::GitAction {
+            thread_id,
+            action,
+            message,
+        } => {
+            if let Some(stream) = ws {
+                let frame = WsClientFrame::GitAction {
+                    thread_id: thread_id.clone(),
+                    action,
+                    message,
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    let _ = stream.send(Message::Text(txt.into())).await;
+                }
+                app.status_banner = format!("Dispatched git {:?} for {thread_id}", action);
+            } else {
+                app.status_banner =
+                    "GitAction requires daemon WS (`saif-bot tui --ws-url ...`)".to_string();
+            }
+        }
+        TuiAction::PtyInput { thread_id, bytes } => {
+            if let Some(stream) = ws {
+                let frame = WsClientFrame::PtyInput {
+                    thread_id: thread_id.clone(),
+                    bytes_b64: BASE64.encode(&bytes),
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    let _ = stream.send(Message::Text(txt.into())).await;
+                }
+                app.status_banner = format!("Sent PTY input to {thread_id}");
+            } else {
+                app.status_banner =
+                    "PtyInput requires daemon WS (`saif-bot tui --ws-url ...`)".to_string();
+            }
+        }
         TuiAction::None => {}
     }
     Ok(false)
+}
+
+fn refresh_selected_thread_details(home: &Path, app: &mut TuiApp) {
+    let Some(sel) = app.selected_thread().cloned() else {
+        app.diff_preview.clear();
+        return;
+    };
+    if let Ok((raw, _)) = collect_worktree_diff(Path::new(&sel.worktree_path)) {
+        app.diff_preview = raw;
+    } else {
+        app.diff_preview.clear();
+    }
+    let db_path = home.join("state.db");
+    if !db_path.is_file() {
+        return;
+    }
+    if let Ok(store) = VaultStore::open(&db_path) {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            app.transcripts.entry(sel.thread_id)
+        {
+            let mut lines = Vec::new();
+            if let Ok(turns) = store.list_turns_for_thread(entry.key()) {
+                let events = store
+                    .list_turn_events_for_thread(entry.key())
+                    .unwrap_or_default();
+                for t in turns {
+                    lines.push(format!(
+                        "[user #{} {}] {}",
+                        t.seq, t.profile_id, t.user_prompt
+                    ));
+                    for ev in events.iter().filter(|e| e.turn_id == t.turn_id) {
+                        lines.push(format!("[{}] {}", ev.event_kind, ev.payload_json));
+                    }
+                    if let Some(summary) = t.checkpoint_summary {
+                        lines.push(format!("[{}] {}", t.status, summary));
+                    }
+                }
+            }
+            if !lines.is_empty() {
+                entry.insert(lines);
+            }
+        }
+    }
 }
 
 fn hydrate_from_vault(home: &Path, app: &mut TuiApp) -> Result<(), TuiError> {
@@ -189,6 +322,7 @@ fn hydrate_from_vault(home: &Path, app: &mut TuiApp) -> Result<(), TuiError> {
         .collect();
     app.sort_inbox();
     app.profiles = store.list_profiles()?;
+    app.nodes = store.list_nodes()?;
     app.pending_approvals = store
         .list_approval_requests(Some("pending"))?
         .into_iter()
@@ -201,11 +335,7 @@ fn hydrate_from_vault(home: &Path, app: &mut TuiApp) -> Result<(), TuiError> {
         })
         .collect();
 
-    if let Some(sel) = app.selected_thread() {
-        if let Ok((raw, _)) = collect_worktree_diff(Path::new(&sel.worktree_path)) {
-            app.diff_preview = raw;
-        }
-    }
+    refresh_selected_thread_details(home, app);
     Ok(())
 }
 
