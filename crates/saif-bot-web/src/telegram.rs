@@ -285,6 +285,37 @@ impl TelegramApprovalAdapter {
     }
 }
 
+/// Format a secret-redacted Telegram handoff card for SAIF B2B retainer leads.
+pub fn format_b2b_lead_handoff_message(
+    prospect: &str,
+    vertical: &str,
+    tier: &str,
+    roi_multiple: f64,
+    approval_id: &str,
+) -> String {
+    let clean_field = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "-".to_string()
+        } else {
+            redact_sensitive_text(trimmed)
+        }
+    };
+    let safe_prospect = clean_field(prospect);
+    let safe_vertical = clean_field(vertical);
+    let safe_tier = clean_field(tier);
+    let safe_approval_id = clean_field(approval_id);
+    let roi_text = if roi_multiple.is_finite() && roi_multiple >= 0.0 {
+        format!("{roi_multiple:.2}x")
+    } else {
+        "0.00x".to_string()
+    };
+
+    format!(
+        "[SAIF B2B Retainer Lead]\nApproval ID: {safe_approval_id}\nProspect: {safe_prospect}\nVertical: {safe_vertical}\nRecommended Tier: {safe_tier}\nEstimated ROI: {roi_text}\nActions: /approve {safe_approval_id} | /deny {safe_approval_id}"
+    )
+}
+
 /// Spawn a cancellable Telegram `getUpdates` background polling task.
 pub fn spawn_long_poll_loop(
     adapter: TelegramApprovalAdapter,
@@ -318,4 +349,28 @@ pub fn spawn_long_poll_loop(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_b2b_lead_handoff_card_and_redacts_embedded_secrets() {
+        let msg = format_b2b_lead_handoff_message(
+            "TB Indojaya fr_live_secretLeadToken12",
+            "toko-bangunan",
+            "SAIF Growth (3-Box)",
+            4.75,
+            "appr-b2b-01 GOCSPX-LeakTest1234",
+        );
+        assert!(msg.contains("[SAIF B2B Retainer Lead]"));
+        assert!(msg.contains("Prospect: TB Indojaya [REDACTED_API_KEY]"));
+        assert!(msg.contains("Vertical: toko-bangunan"));
+        assert!(msg.contains("Recommended Tier: SAIF Growth (3-Box)"));
+        assert!(msg.contains("Estimated ROI: 4.75x"));
+        assert!(msg.contains("/approve appr-b2b-01 [REDACTED_API_KEY]"));
+        assert!(!msg.contains("fr_live_secretLeadToken12"));
+        assert!(!msg.contains("GOCSPX-LeakTest1234"));
+    }
 }

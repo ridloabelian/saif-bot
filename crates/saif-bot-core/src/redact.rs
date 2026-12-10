@@ -23,7 +23,17 @@ fn api_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{12,}|\b[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b|\b\d{8,12}:AA[A-Za-z0-9_-]{30,}\b)",
+            r"(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|fr_(?:live|test)_[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{10,}|1//0[A-Za-z0-9_-]{10,}|\b[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b|\b\d{8,12}:AA[A-Za-z0-9_-]{30,}\b)",
+        )
+        .unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn ani_env_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)\b(ANI_SEK_KEY|ANI_SEK_PREVIOUS_KEY|ANI_PAYMENKU_API_KEY|ANI_PAYMENKU_SECRET|ANI_WA_TOKEN)(\s*(?:=|:)\s*)("[^"\n]*"|'[^'\n]*'|[^\s"'`,;)\]]+)"#,
         )
         .unwrap_or_else(|_| unreachable!())
     })
@@ -47,8 +57,20 @@ pub fn redact_sensitive_text(input: &str) -> String {
     let step1 = bearer_re().replace_all(input, "${1}[REDACTED_SECRET]");
     let step2 = connstr_re().replace_all(&step1, "${1}[REDACTED_DB_SECRET]${3}");
     let step3 = api_key_re().replace_all(&step2, "[REDACTED_API_KEY]");
+    let step4 = ani_env_re().replace_all(&step3, |caps: &Captures| {
+        let value = &caps[3];
+        if value.starts_with("[REDACTED")
+            || value
+                .trim_matches('"')
+                .trim_matches('\'')
+                .starts_with("[REDACTED")
+        {
+            return caps[0].to_string();
+        }
+        format!("{}{}[REDACTED_SECRET]", &caps[1], &caps[2])
+    });
     cli_flag_re()
-        .replace_all(&step3, |caps: &Captures| {
+        .replace_all(&step4, |caps: &Captures| {
             let value = &caps[4];
             if value.starts_with("[REDACTED") {
                 return caps[0].to_string();
@@ -123,6 +145,43 @@ mod tests {
         );
         let prose = "non-token prose and json {\"--token\": \"key_name_only\"}";
         assert_eq!(redact_sensitive_text(prose), prose);
+    }
+
+    #[test]
+    fn masks_flareroute_google_oauth_and_ani_secrets() {
+        let raw = concat!(
+            "fr_live_routerSecret987654 and fr_test_stagingKey123456; ",
+            "GOCSPX-TestGoogleSecret123 ya29.a0ShortTok12 1//0gRefreshTokenAbc123; ",
+            "ANI_SEK_KEY=OldSekKey999 ANI_SEK_PREVIOUS_KEY=\"PrevSek888\" ",
+            "ANI_PAYMENKU_API_KEY=pm_live_001 ANI_PAYMENKU_SECRET='whsec_ani_9' ANI_WA_TOKEN=wa_tok_77"
+        );
+        let cleaned = redact_sensitive_text(raw);
+        for leaked in [
+            "fr_live_routerSecret987654",
+            "fr_test_stagingKey123456",
+            "GOCSPX-TestGoogleSecret123",
+            "ya29.a0ShortTok12",
+            "1//0gRefreshTokenAbc123",
+            "OldSekKey999",
+            "PrevSek888",
+            "pm_live_001",
+            "whsec_ani_9",
+            "wa_tok_77",
+        ] {
+            assert!(
+                !cleaned.contains(leaked),
+                "leaked secret {leaked} in: {cleaned}"
+            );
+        }
+        assert!(cleaned.contains("ANI_SEK_KEY=[REDACTED_SECRET]"));
+        assert!(cleaned.contains("ANI_SEK_PREVIOUS_KEY=[REDACTED_SECRET]"));
+        assert!(cleaned.contains("ANI_PAYMENKU_API_KEY=[REDACTED_SECRET]"));
+        assert!(cleaned.contains("ANI_PAYMENKU_SECRET=[REDACTED_SECRET]"));
+        assert!(cleaned.contains("ANI_WA_TOKEN=[REDACTED_SECRET]"));
+
+        // Prose referencing ANI key names without assignment stays readable.
+        let note = "Rotate ANI_SEK_KEY and ANI_WA_TOKEN via vault checklist.";
+        assert_eq!(redact_sensitive_text(note), note);
     }
 
     #[test]

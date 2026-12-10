@@ -17,5 +17,8 @@ pub use runtime::{
     spawn_post_approval_executor, start_thread_turn, ManagedPty, MeshRuntimeCreds, RuntimeRegistry,
 };
 pub use server::{build_router, serve, WebConfig, WebError, WebState};
-pub use telegram::{spawn_long_poll_loop, TelegramApprovalAdapter, TelegramConfig, TelegramError};
+pub use telegram::{
+    format_b2b_lead_handoff_message, spawn_long_poll_loop, TelegramApprovalAdapter, TelegramConfig,
+    TelegramError,
+};
 pub use vapid::{encrypt_rfc8291_aes128gcm, VapidError, VapidKeys, VapidPushClient};
