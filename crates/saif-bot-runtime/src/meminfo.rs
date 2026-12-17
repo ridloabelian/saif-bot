@@ -81,6 +81,8 @@ pub fn parse_proc_meminfo(content: &str) -> Result<HostMemorySnapshot, GuardErro
 pub fn read_host_memory() -> Result<HostMemorySnapshot, GuardError> {
     #[cfg(target_os = "macos")]
     {
+        use std::path::PathBuf;
+
         let sysctl_out = std::process::Command::new("sysctl")
             .args(["-n", "hw.memsize"])
             .output()
